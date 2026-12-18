@@ -84,7 +84,6 @@ final class RouterViewModel {
     private var clientGeneration = 0
     /// Bumped on every start/stop so a superseded watchdog task cannot touch current state.
     private var watchdogGeneration = 0
-    private var manualReconnectGraceUntil: Date?
     private var lastStationFetchAt: Date?
     private var currentRefreshStartedAt: ContinuousClock.Instant?
     private var consecutiveInitialPollFailures = 0
@@ -282,7 +281,8 @@ final class RouterViewModel {
 
     // MARK: - Watchdog Controls
 
-    func startWatchdog(userInitiated: Bool = false) {
+    /// `startInVerification` restarts the runner in post-reconnect verification (after a manual reconnect).
+    func startWatchdog(userInitiated: Bool = false, startInVerification: Bool = false) {
         if userInitiated {
             routerShutdownState = .none
         } else if routerShutdownState != .none || isShuttingDownRouter {
@@ -367,9 +367,6 @@ final class RouterViewModel {
                         if self.isReconnectingWAN {
                             return "正在执行手动重连，跳过本次自动重连"
                         }
-                        if let until = self.manualReconnectGraceUntil, Date() < until {
-                            return "手动重连后的保护期内，暂不自动重连"
-                        }
                         if self.settings.watchdogConfig.onlyWhenWiFiMatched {
                             let profile = self.activeProfile
                             let wiredMatched = !self.activeWiredInterfaces(boundTo: profile).isEmpty
@@ -386,6 +383,7 @@ final class RouterViewModel {
                         return nil
                     }
                 },
+                startInVerification: startInVerification,
                 onEvent: { [weak self] event in
                     await MainActor.run {
                         guard let self, self.watchdogGeneration == generation else { return }
@@ -503,8 +501,12 @@ final class RouterViewModel {
             Task { [weak self] in
                 await self?.finalizeReconnectIPTracking(isAutomatic: true, state: state, beforeIP: beforeIP)
             }
-        case .reconnectVerified:
-            break
+        case let .reconnectVerified(recovered, elapsedSec):
+            if recovered {
+                appendReconnectLog(.info, "重连后验证通过（用时 \(elapsedSec)s）")
+            } else {
+                appendReconnectLog(.warning, "重连后验证未通过：\(elapsedSec)s 内外网仍不通")
+            }
         case let .log(entry):
             appendWatchdogLog(entry)
         }
@@ -1227,23 +1229,28 @@ final class RouterViewModel {
         }
 
         isReconnectingWAN = true
-        defer {
-            isReconnectingWAN = false
-            // Give the fresh link the same quiet period an automatic reconnect gets.
-            manualReconnectGraceUntil = Date().addingTimeInterval(TimeInterval(settings.watchdogConfig.postReconnectGraceSec))
-        }
+        defer { isReconnectingWAN = false }
         lastError = nil
         appendReconnectLog(.info, "手动重连触发")
+        appendWatchdogLog(WatchdogLogEntry(level: .info, message: "手动重连触发"))
 
         var beforeIP = WANIPSnapshot(snapshot: snapshot)
         if beforeIP.isEmpty {
             await waitForIdleRefreshAndFetch(silent: true)
             beforeIP = WANIPSnapshot(snapshot: snapshot)
         }
+        let reconnectProfileID = activeProfile.id
 
         do {
             let newState = try await client.reconnectInternet()
             isSessionOccupied = false
+            appendWatchdogLog(WatchdogLogEntry(level: .info, message: "手动重连完成：\(newState.localizedLabel)"))
+            if isWatchdogRunning, settings.activeProfileID == reconnectProfileID {
+                // Restart in verification so an in-flight confirmation or verification cannot misread the
+                // manual fix as a blip, and the fresh link is still checked.
+                appendWatchdogLog(WatchdogLogEntry(level: .info, message: "手动重连接管，重新验证"))
+                startWatchdog(startInVerification: true)
+            }
             let afterIP = await finalizeReconnectIPTracking(isAutomatic: false, state: newState, beforeIP: beforeIP)
             if newState.isConnected {
                 let ipSuffix = afterIP.hasChanged(from: beforeIP) ? "（外网 IP 已更新）" : ""
@@ -1257,9 +1264,11 @@ final class RouterViewModel {
             }
             lastError = routerError.localizedDescription
             appendReconnectLog(.error, "手动重连失败：\(routerError.localizedDescription)")
+            appendWatchdogLog(WatchdogLogEntry(level: .warning, message: "手动重连失败：\(routerError.localizedDescription)"))
         } catch {
             lastError = error.localizedDescription
             appendReconnectLog(.error, "手动重连失败：\(error.localizedDescription)")
+            appendWatchdogLog(WatchdogLogEntry(level: .warning, message: "手动重连失败：\(error.localizedDescription)"))
         }
     }
 

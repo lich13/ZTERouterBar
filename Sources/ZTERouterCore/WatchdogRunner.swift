@@ -137,7 +137,7 @@ public struct WatchdogRunner: Sendable {
         await onEvent(.log(WatchdogLogEntry(
             level: .info,
             message: config.autoReconnectEnabled
-                ? "保活守护启动：\(summaryDesc)，持续异常 \(config.failureWindowSec)s 才重连（确认期每 \(config.recheckIntervalSec)s 复检），重连后保护 \(config.postReconnectGraceSec)s"
+                ? "保活守护启动：\(summaryDesc)，持续异常 \(config.failureWindowSec)s 才重连（确认期每 \(config.recheckIntervalSec)s 复检），重连后验证时限 \(config.postReconnectGraceSec)s"
                 : "保活守护启动：\(summaryDesc)，自动重连未开启，连续 2 次探测不通仅通知"
         )))
 
@@ -452,7 +452,7 @@ private final class WatchdogSession {
     }
 
     private func coolDown() async throws {
-        let cooldownSec = max(config.cooldownSec, config.postReconnectGraceSec)
+        let cooldownSec = config.cooldownSec
         await onEvent(.phaseChanged(.coolingDown(seconds: cooldownSec)))
         await log(.error, "已连续重连 \(consecutiveReconnects) 次且期间未见恢复，冷却 \(cooldownSec)s 后再继续监测")
         consecutiveReconnects = 0

@@ -261,7 +261,7 @@ struct WatchdogView: View {
                         numberInput("确认期复检间隔 (s)", value: $draftConfig.recheckIntervalSec, range: WatchdogConfig.recheckIntervalRange)
                     }
                     GridRow {
-                        numberInput("重连后保护期 (s)", value: $draftConfig.postReconnectGraceSec, range: WatchdogConfig.postReconnectGraceRange)
+                        numberInput("重连后验证时限 (s)", value: $draftConfig.postReconnectGraceSec, range: WatchdogConfig.postReconnectGraceRange)
                         numberInput("连续重连上限 (次)", value: $draftConfig.maxConsecutiveReconnects, range: WatchdogConfig.maxConsecutiveReconnectsRange)
                     }
                     GridRow {
@@ -269,9 +269,9 @@ struct WatchdogView: View {
                     }
                 }
 
-                Text("触发节奏：各端点按自身频率(s)与超时(s)独立检测；判为异常后每 \(draftConfig.recheckIntervalSec)s 对全部端点复检，连续 2 次不通先推送通知，任一轮恢复即取消。"
+                Text("触发节奏：各端点按自身频率(s)与超时(s)独立检测；任一端点不通即进入确认期，每 \(draftConfig.recheckIntervalSec)s 对全部端点复检，连续 2 次不通先推送通知，任一轮恢复即取消；本机网络断开时只暂停判定。"
                     + (draftConfig.autoReconnectEnabled
-                        ? "持续异常满 \(draftConfig.failureWindowSec)s 才重连，重连后 \(draftConfig.postReconnectGraceSec)s 保护期内不探测、不重连，之后从头监测。"
+                        ? "持续异常满 \(draftConfig.failureWindowSec)s 才重连；重连（含手动重连）后 \(WatchdogRunner.settleSec)s 开始验证，每 \(draftConfig.recheckIntervalSec)s 一轮，任一轮正常即通过，\(draftConfig.postReconnectGraceSec)s 内仍不通则再次重连，连续 \(draftConfig.maxConsecutiveReconnects) 次未通过则冷却 \(draftConfig.cooldownSec)s。"
                         : "自动重连未开启：只通知、不重连，下方重连参数暂不生效。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
