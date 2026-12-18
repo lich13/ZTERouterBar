@@ -13,6 +13,10 @@ final class WiFiNetworkMonitor: NSObject, CLLocationManagerDelegate, CWEventDele
     var isWiFiPoweredOn: Bool
     var authorizationStatus: CLAuthorizationStatus
     var isWiFiPathSatisfied: Bool = false
+    /// Wired interfaces whose link is up (e.g. the router tethered over USB); see `WiredInterfaceScanner`.
+    var activeWiredInterfaces: [WiredInterfaceIdentity] = []
+    /// The link-up wired interfaces holding an IPv4 address: the ones worth offering for binding.
+    var addressedWiredInterfaces: [WiredInterfaceIdentity] = []
 
     private let locationManager = CLLocationManager()
     private let wifiClient = CWWiFiClient.shared()
@@ -37,10 +41,14 @@ final class WiFiNetworkMonitor: NSObject, CLLocationManagerDelegate, CWEventDele
     var onSystemWillSleep: (@MainActor () -> Void)?
     var onSystemDidWake: (@MainActor () -> Void)?
     var onInteractiveGUIEvent: (@MainActor () -> Void)?
+    var onWiredInterfacesChanged: (@MainActor ([WiredInterfaceIdentity]) -> Void)?
 
     override init() {
         self.authorizationStatus = locationManager.authorizationStatus
         self.isWiFiPoweredOn = wifiClient.interface()?.powerOn() ?? false
+        let wired = WiredInterfaceScanner.scan()
+        self.activeWiredInterfaces = wired.active
+        self.addressedWiredInterfaces = wired.active.filter { wired.ipv4Names.contains($0.bsdName) }
         super.init()
         locationManager.delegate = self
         wifiClient.delegate = self
@@ -71,6 +79,7 @@ final class WiFiNetworkMonitor: NSObject, CLLocationManagerDelegate, CWEventDele
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.refreshSSID(scheduleFollowUpIfNil: true)
+                self.refreshWiredInterfaces()
                 if self.isWiFiPathSatisfied || self.isWiFiPoweredOn {
                     self.onWiFiPathReady?()
                 }
@@ -128,6 +137,28 @@ final class WiFiNetworkMonitor: NSObject, CLLocationManagerDelegate, CWEventDele
         if ssidChanged || powerChanged {
             onSSIDChanged?(normalized)
         }
+    }
+
+    /// Rescans wired links and reports a change (plug, unplug, link down/up).
+    func refreshWiredInterfaces() {
+        let wired = WiredInterfaceScanner.scan()
+        let scanned = wired.active
+        let addressed = scanned.filter { wired.ipv4Names.contains($0.bsdName) }
+        if addressed != addressedWiredInterfaces {
+            addressedWiredInterfaces = addressed
+        }
+        guard Set(scanned.compactMap(\.key)) != Set(activeWiredInterfaces.compactMap(\.key)) else {
+            if scanned != activeWiredInterfaces {
+                activeWiredInterfaces = scanned
+            }
+            return
+        }
+        activeWiredInterfaces = scanned
+        onWiredInterfacesChanged?(scanned)
+    }
+
+    var hasActiveWiredLink: Bool {
+        !activeWiredInterfaces.isEmpty
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
@@ -192,6 +223,7 @@ final class WiFiNetworkMonitor: NSObject, CLLocationManagerDelegate, CWEventDele
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.refreshWiredInterfaces()
                 self.onSystemDidWake?()
                 self.scheduleInteractiveGUICheck()
             }

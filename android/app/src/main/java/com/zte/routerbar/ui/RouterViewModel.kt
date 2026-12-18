@@ -66,6 +66,7 @@ data class RouterUiState(
     val selectedChartMetric: SignalChartMetric = SignalChartMetric.RSRP,
     val isRefreshing: Boolean = false,
     val isReconnectingWan: Boolean = false,
+    val isShuttingDown: Boolean = false,
     val isSavingProfile: Boolean = false,
     val isSessionOccupied: Boolean = false,
     val probeEndpoints: List<ProbeEndpoint> = ProbeEndpoint.defaultPresets(),
@@ -691,6 +692,10 @@ class RouterViewModel(
 
     suspend fun reconnectWanNow() {
         if (_uiState.value.isReconnectingWan) return
+        if (_uiState.value.isShuttingDown) {
+            showToast("正在发送关机指令，请稍候")
+            return
+        }
         val client = activeClient
         if (client == null || activePassword.isEmpty()) {
             _uiState.update { it.copy(lastError = "请先配置路由器地址与管理密码。") }
@@ -755,6 +760,60 @@ class RouterViewModel(
             _uiState.update { it.copy(lastError = err.message ?: "重连外网失败") }
         } finally {
             _uiState.update { it.copy(isReconnectingWan = false) }
+        }
+    }
+
+    fun triggerShutdownDevice() {
+        scope.launch { shutdownDeviceNow() }
+    }
+
+    /** One-click power-off: no confirmation, mutually exclusive with the WAN reconnect. */
+    suspend fun shutdownDeviceNow() {
+        val state = _uiState.value
+        if (state.isShuttingDown) return
+        if (state.isReconnectingWan) {
+            showToast("正在重连外网，请稍候")
+            return
+        }
+        val client = activeClient
+        if (client == null || activePassword.isEmpty()) {
+            _uiState.update { it.copy(lastError = "请先配置路由器地址与管理密码。") }
+            return
+        }
+        val profileId = state.activeProfileId
+        val gen = clientGeneration
+
+        _uiState.update { it.copy(isShuttingDown = true, lastError = null) }
+        try {
+            client.shutdownDevice()
+            if (clientGeneration != gen || _uiState.value.activeProfileId != profileId) return
+            rebuildClient()
+            _uiState.update {
+                it.copy(
+                    snapshot = null,
+                    signalAssessment = null,
+                    signalHistory = emptyList(),
+                    isSessionOccupied = false,
+                    reconnectIpBanner = null
+                )
+            }
+            if (isForegroundActive) {
+                startPollingLoop(delayFirstPoll = true)
+            }
+            showToast("已发送关机指令，路由器即将关机")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (routerErr: ZteRouterException) {
+            if (clientGeneration != gen || _uiState.value.activeProfileId != profileId) return
+            if (routerErr is ZteRouterException.DuplicateUser) {
+                _uiState.update { it.copy(isSessionOccupied = true) }
+            }
+            _uiState.update { it.copy(lastError = "关机失败：${routerErr.message}") }
+        } catch (err: Exception) {
+            if (clientGeneration != gen || _uiState.value.activeProfileId != profileId) return
+            _uiState.update { it.copy(lastError = "关机失败：${err.message ?: "未知错误"}") }
+        } finally {
+            _uiState.update { it.copy(isShuttingDown = false) }
         }
     }
 

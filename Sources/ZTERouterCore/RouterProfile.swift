@@ -1,25 +1,79 @@
 import Foundation
 import notify
 
+/// A wired (Ethernet-type) network interface, identified only by its permanent hardware address;
+/// the BSD name and display name are kept for display.
+public struct WiredInterfaceIdentity: Codable, Equatable, Hashable, Sendable {
+    public var hardwareAddress: String
+    public var bsdName: String
+    public var displayName: String
+
+    public init(hardwareAddress: String, bsdName: String = "", displayName: String = "") {
+        self.hardwareAddress = hardwareAddress
+        self.bsdName = bsdName
+        self.displayName = displayName
+    }
+
+    /// Lowercased hardware address; nil when the interface has none, in which case it is never matched.
+    public var key: String? {
+        let normalized = hardwareAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    public func sameDevice(as other: WiredInterfaceIdentity) -> Bool {
+        guard let key else { return false }
+        return key == other.key
+    }
+
+    public var displayLabel: String {
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = name.isEmpty ? (key ?? bsdName) : name
+        return bsdName.isEmpty ? base : "\(base) (\(bsdName))"
+    }
+}
+
 public struct RouterProfile: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var name: String
     public var routerURLString: String
     public var wifiSSIDs: [String]
     public var hashPreference: AuthHashPreference
+    public var wiredInterfaces: [WiredInterfaceIdentity]
 
     public init(
         id: UUID = UUID(),
         name: String,
         routerURLString: String,
         wifiSSIDs: [String] = [],
-        hashPreference: AuthHashPreference = .auto
+        hashPreference: AuthHashPreference = .auto,
+        wiredInterfaces: [WiredInterfaceIdentity] = []
     ) {
         self.id = id
         self.name = name
         self.routerURLString = routerURLString
         self.wifiSSIDs = wifiSSIDs
         self.hashPreference = hashPreference
+        self.wiredInterfaces = wiredInterfaces
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decode(UUID.self, forKey: .id),
+            name: try container.decode(String.self, forKey: .name),
+            routerURLString: try container.decode(String.self, forKey: .routerURLString),
+            wifiSSIDs: try container.decodeIfPresent([String].self, forKey: .wifiSSIDs) ?? [],
+            hashPreference: try container.decodeIfPresent(AuthHashPreference.self, forKey: .hashPreference) ?? .auto,
+            wiredInterfaces: try container.decodeIfPresent([WiredInterfaceIdentity].self, forKey: .wiredInterfaces) ?? []
+        )
+    }
+
+    public func matches(wired interface: WiredInterfaceIdentity) -> Bool {
+        wiredInterfaces.contains { $0.sameDevice(as: interface) }
+    }
+
+    public func matches(anyWired interfaces: [WiredInterfaceIdentity]) -> Bool {
+        interfaces.contains { matches(wired: $0) }
     }
 
     public static func normalizeSSIDList(_ raw: String) -> [String] {
@@ -52,6 +106,18 @@ public enum RouterProfileMatcher {
         let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return profiles.first { $0.matches(ssid: trimmed) }
+    }
+
+    /// The Wi-Fi name wins; otherwise the first profile bound to any active wired interface.
+    public static func match(
+        ssid: String?,
+        wired: [WiredInterfaceIdentity],
+        in profiles: [RouterProfile]
+    ) -> RouterProfile? {
+        if let bySSID = match(ssid: ssid, in: profiles) {
+            return bySSID
+        }
+        return profiles.first { $0.matches(anyWired: wired) }
     }
 }
 
@@ -247,9 +313,45 @@ public struct WiFiTriggerPollPolicy: Equatable, Sendable {
         suppressedSSID: inout String?,
         reassociatedAfterNil: Bool = false
     ) -> WiFiTriggerPrecheckOutcome {
+        var noWiredSuppression: [String] = []
+        return precheck(
+            wifiOnlyLaunch: wifiOnlyLaunch,
+            poweredOn: poweredOn,
+            rawSSID: rawSSID,
+            profiles: profiles,
+            activeWired: [],
+            suppressedSSID: &suppressedSSID,
+            suppressedWiredKeys: &noWiredSuppression,
+            reassociatedAfterNil: reassociatedAfterNil
+        )
+    }
+
+    /// `activeWired` lists wired interfaces whose link is up. A bound one that the user did not quit on
+    /// launches right away; a quit hold on a wired interface lasts until its link goes away.
+    public static func precheck(
+        wifiOnlyLaunch: Bool,
+        poweredOn: Bool,
+        rawSSID: String?,
+        profiles: [RouterProfile],
+        activeWired: [WiredInterfaceIdentity],
+        suppressedSSID: inout String?,
+        suppressedWiredKeys: inout [String],
+        reassociatedAfterNil: Bool = false
+    ) -> WiFiTriggerPrecheckOutcome {
         guard wifiOnlyLaunch else {
             suppressedSSID = nil
+            suppressedWiredKeys = []
             return .result(.terminal("mode disabled"))
+        }
+
+        let activeKeys = Set(activeWired.compactMap(\.key))
+        suppressedWiredKeys.removeAll { !activeKeys.contains($0) }
+        let launchableWired = activeWired.contains { interface in
+            guard let key = interface.key, !suppressedWiredKeys.contains(key) else { return false }
+            return profiles.contains { $0.matches(wired: interface) }
+        }
+        if launchableWired {
+            return .readyToLaunch
         }
 
         let ssid = poweredOn ? Self.normalizedSSID(rawSSID) : nil
@@ -301,13 +403,42 @@ public struct WiFiTriggerPollPolicy: Equatable, Sendable {
         now: ContinuousClock.Instant,
         performLaunch: () -> String
     ) -> WiFiTriggerStepDecision {
+        var noWiredSuppression: [String] = []
+        return evaluateStep(
+            wifiOnlyLaunch: wifiOnlyLaunch,
+            poweredOn: poweredOn,
+            rawSSID: rawSSID,
+            profiles: profiles,
+            activeWired: [],
+            suppressedSSID: &suppressedSSID,
+            suppressedWiredKeys: &noWiredSuppression,
+            isInitialEvent: isInitialEvent,
+            now: now,
+            performLaunch: performLaunch
+        )
+    }
+
+    public mutating func evaluateStep(
+        wifiOnlyLaunch: Bool,
+        poweredOn: Bool,
+        rawSSID: String?,
+        profiles: [RouterProfile],
+        activeWired: [WiredInterfaceIdentity],
+        suppressedSSID: inout String?,
+        suppressedWiredKeys: inout [String],
+        isInitialEvent: Bool?,
+        now: ContinuousClock.Instant,
+        performLaunch: () -> String
+    ) -> WiFiTriggerStepDecision {
         let checkResult: WiFiTriggerCheckResult
         switch Self.precheck(
             wifiOnlyLaunch: wifiOnlyLaunch,
             poweredOn: poweredOn,
             rawSSID: rawSSID,
             profiles: profiles,
+            activeWired: activeWired,
             suppressedSSID: &suppressedSSID,
+            suppressedWiredKeys: &suppressedWiredKeys,
             reassociatedAfterNil: grantedAssociationWindow
         ) {
         case let .result(res):

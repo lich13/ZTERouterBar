@@ -14,7 +14,21 @@ enum LaunchMode: String, CaseIterable, Identifiable {
         switch self {
         case .manual: "手动启动"
         case .atLogin: "登录 macOS 时启动"
-        case .wifiOnly: "仅连接已绑定 Wi-Fi 时启动（离开后自动退出）"
+        case .wifiOnly: "仅连接已绑定 Wi-Fi 或以太网卡时启动（离开后自动退出）"
+        }
+    }
+}
+
+/// Progress of a power-off command until the router is seen offline and then back online.
+enum RouterShutdownState: Equatable {
+    case none
+    case awaitingOffline(profileID: UUID, resumeWatchdog: Bool)
+    case awaitingOnline(profileID: UUID, resumeWatchdog: Bool)
+
+    var profileID: UUID? {
+        switch self {
+        case .none: nil
+        case let .awaitingOffline(id, _), let .awaitingOnline(id, _): id
         }
     }
 }
@@ -39,6 +53,7 @@ final class RouterViewModel {
 
     var isRefreshing: Bool = false
     var isReconnectingWAN: Bool = false
+    var isShuttingDownRouter: Bool = false
     var isSessionOccupied: Bool = false
     var isUIActive: Bool = false
     var isBlockingAutoQuit: Bool = false
@@ -81,6 +96,8 @@ final class RouterViewModel {
     private var isActivitySuspendedForUnboundWiFi = false
     private var watchdogPausedForUnboundWiFi = false
     private var pendingAutoBeforeIP: WANIPSnapshot = WANIPSnapshot()
+    /// After a power-off command: wait to see the router go offline, then come back, before the watchdog resumes.
+    private var routerShutdownState: RouterShutdownState = .none
     private var handledAutoReconnectFinish = false
 
     private let prober: any EndpointProbing = URLEndpointProber()
@@ -120,9 +137,16 @@ final class RouterViewModel {
         wifiMonitor.onInteractiveGUIEvent = { [weak self] in
             self?.handleInteractiveGUIEvent()
         }
+        wifiMonitor.onWiredInterfacesChanged = { [weak self] _ in
+            self?.handleWiredInterfacesChanged()
+        }
 
         if settings.autoMatchByWiFi,
-           let matched = RouterProfileMatcher.match(ssid: wifiMonitor.currentSSID, in: settings.profiles) {
+           let matched = RouterProfileMatcher.match(
+               ssid: wifiMonitor.currentSSID,
+               wired: wifiMonitor.activeWiredInterfaces,
+               in: settings.profiles
+           ) {
             settings.activeProfileID = matched.id
         }
 
@@ -176,6 +200,31 @@ final class RouterViewModel {
         RouterProfileMatcher.match(ssid: wifiMonitor.currentSSID, in: settings.profiles)
     }
 
+    /// The bound Wi-Fi wins; otherwise a profile bound to a wired interface whose link is up.
+    var matchedProfileForCurrentNetwork: RouterProfile? {
+        RouterProfileMatcher.match(
+            ssid: wifiMonitor.currentSSID,
+            wired: wifiMonitor.activeWiredInterfaces,
+            in: settings.profiles
+        )
+    }
+
+    /// Active wired interfaces bound to the given profile, for display and quit holds.
+    func activeWiredInterfaces(boundTo profile: RouterProfile) -> [WiredInterfaceIdentity] {
+        wifiMonitor.activeWiredInterfaces.filter { profile.matches(wired: $0) }
+    }
+
+    /// How the current network matched `profile`, for toasts: Wi-Fi name first, then the wired interface.
+    private func networkMatchDescription(for profile: RouterProfile) -> String {
+        if let ssid = wifiMonitor.currentSSID, profile.matches(ssid: ssid) {
+            return "Wi-Fi「\(ssid)」"
+        }
+        if let wired = activeWiredInterfaces(boundTo: profile).first {
+            return "以太网卡「\(wired.displayName.isEmpty ? wired.bsdName : wired.displayName)」"
+        }
+        return "当前网络"
+    }
+
     func startPolling() {
         guard pollingTask == nil, !wifiLifecycle.isSuspendedOutsideBoundWiFi else { return }
         pollingTask = Task { [weak self] in
@@ -212,7 +261,7 @@ final class RouterViewModel {
         if wifiLifecycle.noteBlockingUIChanged(
             isBlockingAutoQuit: isBlockingAutoQuit,
             wifiOnlyLaunch: settings.wifiOnlyLaunch,
-            isBoundWiFiMatched: matchedProfileForCurrentWiFi != nil
+            isBoundWiFiMatched: matchedProfileForCurrentNetwork != nil
         ) {
             terminateHandler()
             return
@@ -233,7 +282,13 @@ final class RouterViewModel {
 
     // MARK: - Watchdog Controls
 
-    func startWatchdog() {
+    func startWatchdog(userInitiated: Bool = false) {
+        if userInitiated {
+            routerShutdownState = .none
+        } else if routerShutdownState != .none || isShuttingDownRouter {
+            watchdogPhase = .paused(reason: "路由器已关机，待重新上线后恢复")
+            return
+        }
         guard !wifiLifecycle.isSuspendedOutsideBoundWiFi else {
             if !userStoppedWatchdog {
                 watchdogPausedForUnboundWiFi = true
@@ -289,12 +344,19 @@ final class RouterViewModel {
                         if self.credentialState.isSystemSleeping {
                             return "系统正在休眠，跳过本次自动重连"
                         }
+                        if self.isShuttingDownRouter || self.routerShutdownState != .none {
+                            return "路由器关机中，跳过自动重连"
+                        }
                         self.wifiMonitor.refreshSSID(scheduleFollowUpIfNil: false)
+                        self.wifiMonitor.refreshWiredInterfaces()
+                        if !self.wifiMonitor.isWiFiPathSatisfied && !self.wifiMonitor.hasActiveWiredLink {
+                            return "本机未连接到路由器网络，暂不重连"
+                        }
                         if self.settings.autoMatchByWiFi,
-                           let matched = RouterProfileMatcher.match(ssid: self.wifiMonitor.currentSSID, in: self.settings.profiles),
+                           let matched = self.matchedProfileForCurrentNetwork,
                            matched.id != targetProfileID {
-                            self.selectProfile(matched.id, announce: "已按 Wi-Fi「\(self.wifiMonitor.currentSSID ?? "")」自动切换配置：\(matched.name)")
-                            return "Wi-Fi 已切换至「\(matched.name)」，取消向旧配置发重连"
+                            self.selectProfile(matched.id, announce: "已按\(self.networkMatchDescription(for: matched))自动切换配置：\(matched.name)")
+                            return "网络已切换至「\(matched.name)」，取消向旧配置发重连"
                         }
                         guard self.settings.activeProfileID == targetProfileID else {
                             return "当前生效配置已变更，跳过旧配置自动重连"
@@ -309,11 +371,16 @@ final class RouterViewModel {
                             return "手动重连后的保护期内，暂不自动重连"
                         }
                         if self.settings.watchdogConfig.onlyWhenWiFiMatched {
-                            guard let ssid = self.wifiMonitor.currentSSID else {
-                                return "未检测到当前 Wi-Fi 名称（已开启仅匹配 Wi-Fi 时自动重连）"
-                            }
-                            guard self.activeProfile.matches(ssid: ssid) else {
-                                return "当前 Wi-Fi「\(ssid)」未绑定至当前配置「\(self.activeProfile.name)」"
+                            let profile = self.activeProfile
+                            let wiredMatched = !self.activeWiredInterfaces(boundTo: profile).isEmpty
+                            let ssid = self.wifiMonitor.currentSSID
+                            if !wiredMatched {
+                                guard let ssid else {
+                                    return "未检测到已绑定的 Wi-Fi 或以太网卡（已开启仅匹配时自动重连）"
+                                }
+                                guard profile.matches(ssid: ssid) else {
+                                    return "当前 Wi-Fi「\(ssid)」与以太网卡均未绑定至当前配置「\(profile.name)」"
+                                }
                             }
                         }
                         return nil
@@ -357,7 +424,7 @@ final class RouterViewModel {
             stopWatchdog(userInitiated: true)
             showToast("外网保活守护已停止")
         } else {
-            startWatchdog()
+            startWatchdog(userInitiated: true)
             if isWatchdogRunning {
                 showToast("外网保活守护已启动")
             }
@@ -441,8 +508,8 @@ final class RouterViewModel {
         }
     }
 
-    private func appendReconnectLog(_ level: WatchdogLogLevel, _ message: String) {
-        let entry = WatchdogLogEntry(level: level, message: "「\(activeProfile.name)」\(message)")
+    private func appendReconnectLog(_ level: WatchdogLogLevel, _ message: String, profileName: String? = nil) {
+        let entry = WatchdogLogEntry(level: level, message: "「\(profileName ?? activeProfile.name)」\(message)")
         reconnectLogFile.append(entry)
         reconnectLogs.append(entry)
         if reconnectLogs.count > Self.reconnectLogLimit {
@@ -508,11 +575,11 @@ final class RouterViewModel {
         triggerRefresh: Bool
     ) {
         wifiMonitor.refreshSSID(scheduleFollowUpIfNil: true)
+        wifiMonitor.refreshWiredInterfaces()
         if settings.autoMatchByWiFi,
-           let ssid = wifiMonitor.currentSSID,
-           let matched = RouterProfileMatcher.match(ssid: ssid, in: settings.profiles),
+           let matched = matchedProfileForCurrentNetwork,
            matched.id != settings.activeProfileID {
-            selectProfile(matched.id, announce: "已按 Wi-Fi「\(ssid)」自动切换配置：\(matched.name)")
+            selectProfile(matched.id, announce: "已按\(networkMatchDescription(for: matched))自动切换配置：\(matched.name)")
             return
         }
 
@@ -582,6 +649,13 @@ final class RouterViewModel {
         if let targetID = decision.shouldSelectProfileID, let matched {
             selectProfile(targetID, announce: "已按 Wi-Fi「\(ssid ?? "")」自动切换配置：\(matched.name)")
             syncUnboundSuspensionState(skipClientRebuild: true)
+        } else if matched == nil,
+                  settings.autoMatchByWiFi,
+                  let wiredMatched = matchedProfileForCurrentNetwork,
+                  wiredMatched.id != settings.activeProfileID {
+            // Wi-Fi left (or switched to an unbound one) while a wired link bound to another profile is up.
+            selectProfile(wiredMatched.id, announce: "已按\(networkMatchDescription(for: wiredMatched))自动切换配置：\(wiredMatched.name)")
+            syncUnboundSuspensionState(skipClientRebuild: true)
         } else {
             syncUnboundSuspensionState()
             if decision.shouldRefreshSameProfile && !wasSuspendedForUnbound {
@@ -609,6 +683,24 @@ final class RouterViewModel {
                     }
                 }
             }
+        }
+    }
+
+    /// A wired link came up or went away: re-evaluate the bound-network lifecycle and the matched profile.
+    private func handleWiredInterfacesChanged() {
+        let wasSuspendedForUnbound = isActivitySuspendedForUnboundWiFi
+        evaluateLeaveQuit(syncResumeNow: false)
+        guard !wifiLifecycle.isSuspendedOutsideBoundWiFi else { return }
+        if settings.autoMatchByWiFi,
+           let matched = matchedProfileForCurrentNetwork,
+           matched.id != settings.activeProfileID {
+            selectProfile(matched.id, announce: "已按\(networkMatchDescription(for: matched))自动切换配置：\(matched.name)")
+            syncUnboundSuspensionState(skipClientRebuild: true)
+            return
+        }
+        syncUnboundSuspensionState()
+        if !wasSuspendedForUnbound && isCredentialReady && !isSessionOccupied {
+            abortStalledInitialPollOrRefresh(silent: true)
         }
     }
 
@@ -649,18 +741,20 @@ final class RouterViewModel {
 
     func triggerWiFiAutoMatch() {
         wifiMonitor.refreshSSID(scheduleFollowUpIfNil: true)
-        guard settings.autoMatchByWiFi,
-              let ssid = wifiMonitor.currentSSID,
-              let matched = RouterProfileMatcher.match(ssid: ssid, in: settings.profiles) else {
+        wifiMonitor.refreshWiredInterfaces()
+        guard settings.autoMatchByWiFi, let matched = matchedProfileForCurrentNetwork else {
             return
         }
         if matched.id != settings.activeProfileID {
-            selectProfile(matched.id, announce: "已匹配 Wi-Fi「\(ssid)」配置：\(matched.name)")
+            selectProfile(matched.id, announce: "已匹配\(networkMatchDescription(for: matched))配置：\(matched.name)")
         }
     }
 
     func selectProfile(_ profileID: UUID, announce: String? = nil) {
         guard settings.profiles.contains(where: { $0.id == profileID }) else { return }
+        if routerShutdownState.profileID != profileID {
+            routerShutdownState = .none
+        }
         let wasWatchdogRunning = isWatchdogRunning || watchdogPausedForUnboundWiFi
         watchdogPausedForUnboundWiFi = false
         credentialState.noteProfileSelected()
@@ -1029,12 +1123,19 @@ final class RouterViewModel {
             self.recordSignalSample(from: fresh)
             self.lastError = nil
             self.isSessionOccupied = false
+            self.noteRouterPollResult(reachable: true)
         } catch let routerError as ZTERouterError {
             guard clientGeneration == gen else { return }
             if self.snapshot == nil {
                 self.consecutiveInitialPollFailures += 1
             }
             credentialState.noteRouterInteractionResult(error: routerError)
+            switch routerError {
+            case .transportError, .httpError:
+                noteRouterPollResult(reachable: false)
+            default:
+                noteRouterPollResult(reachable: true)
+            }
             switch routerError {
             case .duplicateUser:
                 self.isSessionOccupied = true
@@ -1052,8 +1153,37 @@ final class RouterViewModel {
             if self.snapshot == nil {
                 self.consecutiveInitialPollFailures += 1
             }
+            noteRouterPollResult(reachable: false)
             if !silent || self.snapshot == nil {
                 self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Drives the post-shutdown wait: the router must first be seen offline, then answer again.
+    private func noteRouterPollResult(reachable: Bool) {
+        switch routerShutdownState {
+        case .none:
+            return
+        case let .awaitingOffline(profileID, resume):
+            if !reachable {
+                routerShutdownState = .awaitingOnline(profileID: profileID, resumeWatchdog: resume)
+            }
+        case let .awaitingOnline(profileID, resume):
+            guard reachable, profileID == settings.activeProfileID else { return }
+            routerShutdownState = .none
+            appendWatchdogLog(WatchdogLogEntry(level: .info, message: "路由器已重新上线"))
+            if resume || credentialState.shouldResumeWatchdog(
+                isCredentialReady: isCredentialReady,
+                isWatchdogRunning: isWatchdogRunning,
+                autoStart: settings.watchdogConfig.autoStart,
+                userStoppedWatchdog: userStoppedWatchdog
+            ) {
+                if !isWatchdogRunning && !userStoppedWatchdog {
+                    startWatchdog()
+                }
+            } else if !isWatchdogRunning {
+                watchdogPhase = .idle
             }
         }
     }
@@ -1062,6 +1192,14 @@ final class RouterViewModel {
 
     func reconnectWAN() async {
         guard !isReconnectingWAN else { return }
+        if isShuttingDownRouter {
+            showToast("正在发送关机指令，请稍候")
+            return
+        }
+        if case .awaitingOffline = routerShutdownState {
+            showToast("路由器正在关机")
+            return
+        }
         guard watchdogPhase != .reconnecting else {
             showToast("保活守护正在自动重连，请稍候")
             return
@@ -1112,6 +1250,67 @@ final class RouterViewModel {
         } catch {
             lastError = error.localizedDescription
             appendReconnectLog(.error, "手动重连失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Router Power-Off
+
+    /// One-click power-off (`SHUTDOWN_DEVICE`). The watchdog stays paused until the router has gone
+    /// offline and answered again, so it never redials a router that is shutting down.
+    func shutdownRouter() async {
+        guard !isShuttingDownRouter else { return }
+        guard !isReconnectingWAN else {
+            showToast("正在重连外网，请稍候")
+            return
+        }
+        guard watchdogPhase != .reconnecting else {
+            showToast("保活守护正在自动重连，请稍候")
+            return
+        }
+        if !isCredentialReady, activeCredentialIssue?.isSystemDeferred == true, wifiMonitor.isInteractiveGUISession {
+            prepareCredentialsForInteractiveMenuOrPopover()
+        }
+        guard let client, isCredentialReady else {
+            if let issue = activeCredentialIssue {
+                lastError = "需先读取钥匙串中的管理密码（状态码 \(issue.statusCode)）。"
+            } else {
+                lastError = "请先配置路由器地址与密码。"
+            }
+            return
+        }
+
+        let profileID = activeProfile.id
+        let profileName = activeProfile.name
+        let wasWatchdogRunning = isWatchdogRunning
+        isShuttingDownRouter = true
+        defer { isShuttingDownRouter = false }
+        if wasWatchdogRunning {
+            stopWatchdog(userInitiated: false)
+        }
+        lastError = nil
+
+        do {
+            try await client.shutdownDevice()
+            appendReconnectLog(.warning, "手动关机：已发送关机指令", profileName: profileName)
+            guard settings.activeProfileID == profileID else { return }
+            routerShutdownState = .awaitingOffline(profileID: profileID, resumeWatchdog: wasWatchdogRunning)
+            rebuildClient()
+            snapshot = nil
+            signalHistory.removeAll()
+            isSessionOccupied = false
+            watchdogPhase = .paused(reason: "路由器已关机，待重新上线后恢复")
+            showToast("已发送关机指令，路由器即将关机")
+        } catch {
+            appendReconnectLog(.error, "手动关机失败：\(error.localizedDescription)", profileName: profileName)
+            guard settings.activeProfileID == profileID else { return }
+            if let routerError = error as? ZTERouterError, routerError == .duplicateUser {
+                isSessionOccupied = true
+            }
+            lastError = "关机失败：\(error.localizedDescription)"
+            isShuttingDownRouter = false
+            if wasWatchdogRunning && !isWatchdogRunning {
+                startWatchdog()
+            }
         }
     }
 
@@ -1175,7 +1374,8 @@ final class RouterViewModel {
     // MARK: - Launch Mode
 
     var canUseWiFiOnlyLaunch: Bool {
-        wifiMonitor.isLocationAuthorized && settings.profiles.contains { !$0.wifiSSIDs.isEmpty }
+        (wifiMonitor.isLocationAuthorized && settings.profiles.contains { !$0.wifiSSIDs.isEmpty })
+            || settings.profiles.contains { !$0.wiredInterfaces.isEmpty }
     }
 
     func refreshLaunchMode() {
@@ -1190,7 +1390,7 @@ final class RouterViewModel {
         do {
             if mode == .wifiOnly {
                 guard canUseWiFiOnlyLaunch else {
-                    lastError = "请先为路由器配置绑定 Wi-Fi 名称，并授权定位权限以识别当前 Wi-Fi。"
+                    lastError = "请先为路由器配置绑定以太网卡，或绑定 Wi-Fi 名称并授权定位权限以识别当前 Wi-Fi。"
                     return
                 }
                 try WiFiLaunchAgent.install()
@@ -1213,17 +1413,21 @@ final class RouterViewModel {
         evaluateLeaveQuit()
     }
 
-    /// Called by the explicit Quit actions: on a bound Wi-Fi the launch trigger must not bring the app back.
+    /// Called by the explicit Quit actions: on a bound Wi-Fi or wired link the launch trigger must not bring the app back.
     func noteUserQuit() {
         guard settings.wifiOnlyLaunch else { return }
         let priorSSID = wifiMonitor.currentSSID
         wifiMonitor.refreshSSID()
+        wifiMonitor.refreshWiredInterfaces()
         let effectiveSSID = wifiMonitor.currentSSID ?? (wifiMonitor.isWiFiPoweredOn ? priorSSID : nil)
-        guard let ssid = effectiveSSID,
-              RouterProfileMatcher.match(ssid: ssid, in: settings.profiles) != nil else {
-            return
+        let boundSSID = effectiveSSID.flatMap { ssid in
+            RouterProfileMatcher.match(ssid: ssid, in: settings.profiles) != nil ? ssid : nil
         }
-        WiFiLaunchAgent.suppressLaunch(onSSID: ssid)
+        let boundWiredKeys = wifiMonitor.activeWiredInterfaces
+            .filter { interface in settings.profiles.contains { $0.matches(wired: interface) } }
+            .compactMap(\.key)
+        guard boundSSID != nil || !boundWiredKeys.isEmpty else { return }
+        WiFiLaunchAgent.suppressLaunch(onSSID: boundSSID, wiredKeys: boundWiredKeys)
     }
 
     /// In Wi-Fi-only mode, immediately suspends polling and watchdog upon leaving a bound Wi-Fi, then
@@ -1233,7 +1437,7 @@ final class RouterViewModel {
             wifiOnlyLaunch: settings.wifiOnlyLaunch,
             currentSSID: wifiMonitor.currentSSID,
             isWiFiPoweredOn: wifiMonitor.isWiFiPoweredOn,
-            isBoundWiFiMatched: matchedProfileForCurrentWiFi != nil
+            isBoundWiFiMatched: matchedProfileForCurrentNetwork != nil
         )
 
         if evaluation.isSuspendedOutsideBoundWiFi || syncResumeNow {
@@ -1257,10 +1461,11 @@ final class RouterViewModel {
                 guard !Task.isCancelled, let self, self.leaveQuitGeneration == gen else { return }
                 self.leaveQuitTask = nil
                 self.wifiMonitor.refreshSSID()
+                self.wifiMonitor.refreshWiredInterfaces()
                 guard self.leaveQuitGeneration == gen else { return }
                 if self.wifiLifecycle.timerDidFire(
                     wifiOnlyLaunch: self.settings.wifiOnlyLaunch,
-                    isBoundWiFiMatched: self.matchedProfileForCurrentWiFi != nil,
+                    isBoundWiFiMatched: self.matchedProfileForCurrentNetwork != nil,
                     isBlockingAutoQuit: self.isBlockingAutoQuit
                 ) {
                     self.terminateHandler()

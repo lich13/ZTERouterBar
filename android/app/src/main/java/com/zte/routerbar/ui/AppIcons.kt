@@ -149,4 +149,26 @@ object AppIcons {
             }
         }.build()
     }
+
+    val Power: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Power",
+            defaultWidth = 20.dp,
+            defaultHeight = 20.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 3f)
+                lineTo(12f, 11f)
+                moveTo(16.95f, 7.05f)
+                arcTo(7f, 7f, 0f, true, true, 7.05f, 7.05f)
+            }
+        }.build()
+    }
 }

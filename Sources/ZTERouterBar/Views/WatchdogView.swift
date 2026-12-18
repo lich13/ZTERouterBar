@@ -225,7 +225,7 @@ struct WatchdogView: View {
                 Toggle("外网持续异常时自动重连（关闭则仅推送通知）", isOn: $draftConfig.autoReconnectEnabled)
                     .onChange(of: draftConfig.autoReconnectEnabled) { _, _ in applyDraftConfig() }
 
-                Toggle("仅在当前连接的 Wi-Fi 已匹配当前路由器配置时自动重连", isOn: $draftConfig.onlyWhenWiFiMatched)
+                Toggle("仅在当前 Wi-Fi 或以太网卡已匹配当前路由器配置时自动重连", isOn: $draftConfig.onlyWhenWiFiMatched)
                     .onChange(of: draftConfig.onlyWhenWiFiMatched) { _, _ in applyDraftConfig() }
 
                 Toggle("探测不通、自动重连与重连前后 IP 变化时推送 macOS 系统通知（含手动重连）", isOn: Bindable(viewModel.settings).systemNotificationsEnabled)

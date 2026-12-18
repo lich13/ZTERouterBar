@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var passwordDraft: String = ""
     @State private var wifiSSIDsDraft: String = ""
     @State private var hashDraft: AuthHashPreference = .auto
+    @State private var wiredDraft: [WiredInterfaceIdentity] = []
     @State private var savedNote: String?
     @State private var editingHasStoredPassword: Bool = false
     @State private var editingCredentialIssue: ProfileCredentialIssue?
@@ -36,7 +37,7 @@ struct SettingsView: View {
     // MARK: - Wi-Fi Recognition Section
 
     private var wifiRecognitionSection: some View {
-        Section("Wi-Fi 自动识别") {
+        Section("Wi-Fi / 以太网卡自动识别") {
             HStack(spacing: 10) {
                 Image(systemName: viewModel.wifiMonitor.isLocationAuthorized ? "wifi" : "location.slash")
                     .foregroundStyle(viewModel.wifiMonitor.isLocationAuthorized ? .green : .orange)
@@ -88,7 +89,28 @@ struct SettingsView: View {
                 }
             }
 
-            Toggle("切换 Wi-Fi 时自动匹配并切换路由器配置", isOn: Binding(
+            ForEach(recognitionWiredInterfaces, id: \.self) { interface in
+                HStack(spacing: 10) {
+                    Image(systemName: "cable.connector")
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前以太网卡：\(interface.displayLabel)")
+                            .font(.subheadline.weight(.medium))
+                        if let bound = viewModel.settings.profiles.first(where: { $0.matches(wired: interface) }) {
+                            Text("已匹配配置：\(bound.name)")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("尚未将此网卡绑定到任何路由器配置")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                }
+            }
+
+            Toggle("切换 Wi-Fi 或以太网卡时自动匹配并切换路由器配置", isOn: Binding(
                 get: { viewModel.settings.autoMatchByWiFi },
                 set: {
                     viewModel.settings.autoMatchByWiFi = $0
@@ -217,6 +239,8 @@ struct SettingsView: View {
                 .disabled(viewModel.wifiMonitor.currentSSID == nil)
             }
 
+            wiredBindingEditor
+
             Picker("AD 签名算法", selection: $hashDraft) {
                 ForEach(AuthHashPreference.allCases) { algo in
                     Text(algo.displayName).tag(algo)
@@ -232,7 +256,8 @@ struct SettingsView: View {
                             name: nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "路由器配置" : nameDraft.trimmingCharacters(in: .whitespacesAndNewlines),
                             routerURLString: urlDraft.trimmingCharacters(in: .whitespacesAndNewlines),
                             wifiSSIDs: RouterProfile.normalizeSSIDList(wifiSSIDsDraft),
-                            hashPreference: hashDraft
+                            hashPreference: hashDraft,
+                            wiredInterfaces: wiredDraft
                         )
                         savedNote = nil
                         await viewModel.saveProfile(updated, password: passwordDraft, activateAndTest: true)
@@ -258,6 +283,66 @@ struct SettingsView: View {
 
                 if let savedNote {
                     Text(savedNote).font(.caption).foregroundStyle(.green)
+                }
+            }
+        }
+    }
+
+    /// Wired interfaces worth showing: those with an IPv4 address, plus any bound one whose link is up.
+    private var recognitionWiredInterfaces: [WiredInterfaceIdentity] {
+        let monitor = viewModel.wifiMonitor
+        let bound = monitor.activeWiredInterfaces.filter { interface in
+            viewModel.settings.profiles.contains { $0.matches(wired: interface) }
+        }
+        let extra = monitor.addressedWiredInterfaces.filter { candidate in
+            !bound.contains { $0.sameDevice(as: candidate) }
+        }
+        return bound + extra
+    }
+
+    private var wiredBindingEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("绑定以太网卡")
+                Spacer()
+                Menu("绑定当前以太网卡") {
+                    let candidates = viewModel.wifiMonitor.addressedWiredInterfaces
+                    if candidates.isEmpty {
+                        Text("当前没有已连接的以太网卡")
+                    }
+                    ForEach(candidates, id: \.self) { interface in
+                        Button(interface.displayLabel) {
+                            if !wiredDraft.contains(where: { $0.sameDevice(as: interface) }) {
+                                wiredDraft.append(interface)
+                            }
+                        }
+                        .disabled(wiredDraft.contains(where: { $0.sameDevice(as: interface) }))
+                    }
+                }
+                .fixedSize()
+            }
+            if wiredDraft.isEmpty {
+                Text("未绑定。通过 USB 或网线连接此路由器时，可绑定对应网卡：连上该网卡即视为已连接此路由器（用于自动匹配配置与按网络启动）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(wiredDraft, id: \.self) { interface in
+                    HStack(spacing: 6) {
+                        Image(systemName: "cable.connector")
+                            .foregroundStyle(.secondary)
+                        Text(interface.displayLabel)
+                        Text(interface.hardwareAddress)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            wiredDraft.removeAll { $0.sameDevice(as: interface) }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("解除绑定此网卡（保存后生效）")
+                    }
                 }
             }
         }
@@ -303,8 +388,8 @@ struct SettingsView: View {
             }
 
             Text(viewModel.canUseWiFiOnlyLaunch
-                ? "「仅连接已绑定 Wi-Fi 时启动」：平时不常驻；连上任一配置绑定的 Wi-Fi 时由系统即时拉起，切到其他 Wi-Fi 或关闭 Wi-Fi 后约 1.5 秒自动退出（短暂断连留有 8 秒漫游缓冲）。在该 Wi-Fi 下手动退出后，需重新连接该 Wi-Fi 或手动打开才会再次启动。"
-                : "「仅连接已绑定 Wi-Fi 时启动」需要先为路由器配置绑定 Wi-Fi 名称，并授权定位权限以识别当前 Wi-Fi。")
+                ? "「仅连接已绑定 Wi-Fi 或以太网卡时启动」：平时不常驻；连上任一配置绑定的 Wi-Fi，或插上绑定的以太网卡（如 USB 连接的路由器）时由系统即时拉起；两者都断开后约 1.5 秒自动退出（Wi-Fi 短暂断连留有 8 秒漫游缓冲）。在已绑定网络下手动退出后，需重新连接该 Wi-Fi、重新插拔该网卡或手动打开才会再次启动。"
+                : "「仅连接已绑定 Wi-Fi 或以太网卡时启动」需要先为路由器配置绑定以太网卡，或绑定 Wi-Fi 名称并授权定位权限以识别当前 Wi-Fi。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -318,6 +403,7 @@ struct SettingsView: View {
         urlDraft = profile.routerURLString
         wifiSSIDsDraft = profile.wifiSSIDs.joined(separator: ", ")
         hashDraft = profile.hashPreference
+        wiredDraft = profile.wiredInterfaces
         let snapshot = viewModel.editorCredentialSnapshot(forProfileID: profile.id)
         passwordDraft = snapshot.password
         editingHasStoredPassword = snapshot.hasStoredPassword
@@ -337,6 +423,9 @@ struct SettingsView: View {
 
     private func profileSummary(_ profile: RouterProfile) -> String {
         let wifiText = profile.wifiSSIDs.isEmpty ? "未绑定 Wi-Fi" : "Wi-Fi: \(profile.wifiSSIDs.joined(separator: ", "))"
-        return "\(profile.routerURLString) · \(wifiText)"
+        let wiredText = profile.wiredInterfaces.isEmpty
+            ? ""
+            : " · 以太网卡: \(profile.wiredInterfaces.map { $0.displayName.isEmpty ? $0.hardwareAddress : $0.displayName }.joined(separator: ", "))"
+        return "\(profile.routerURLString) · \(wifiText)\(wiredText)"
     }
 }

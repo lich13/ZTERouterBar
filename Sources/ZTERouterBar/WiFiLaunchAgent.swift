@@ -5,9 +5,10 @@ import os
 import XPC
 import ZTERouterCore
 
-/// "Launch only on a bound Wi-Fi": a per-user launchd agent that launchd starts on demand whenever the
-/// network configuration changes. It runs this same executable with `--wifi-trigger`, which checks the
-/// current Wi-Fi against the saved profiles, opens the app on a match, and exits. Nothing stays resident.
+/// "Launch only on a bound Wi-Fi or wired link": a per-user launchd agent that launchd starts on demand
+/// whenever the network configuration changes. It runs this same executable with `--wifi-trigger`, which
+/// checks the current Wi-Fi and wired links against the saved profiles, opens the app on a match, and
+/// exits. Nothing stays resident.
 enum WiFiLaunchAgent {
     static let label = "com.zte.routerbar.wifi-trigger"
     static let triggerArgument = "--wifi-trigger"
@@ -128,17 +129,25 @@ enum WiFiLaunchAgent {
 
     // MARK: - Manual-quit suppression
 
-    /// Remembers the Wi-Fi the user quit on, so the trigger does not bring the app straight back.
-    static func suppressLaunch(onSSID ssid: String) {
-        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        UserDefaults.standard.set(trimmed, forKey: SettingsKeys.wifiLaunchSuppressedSSID)
+    /// Remembers the Wi-Fi and wired links the user quit on, so the trigger does not bring the app
+    /// straight back; a wired hold lasts until that link goes away.
+    static func suppressLaunch(onSSID ssid: String?, wiredKeys: [String]) {
+        let defaults = UserDefaults.standard
+        let trimmed = ssid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            defaults.set(trimmed, forKey: SettingsKeys.wifiLaunchSuppressedSSID)
+        }
+        if !wiredKeys.isEmpty {
+            defaults.set(wiredKeys, forKey: SettingsKeys.wiredLaunchSuppressedKeys)
+        }
         CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
     }
 
     static func clearSuppression() {
-        guard UserDefaults.standard.object(forKey: SettingsKeys.wifiLaunchSuppressedSSID) != nil else { return }
-        UserDefaults.standard.removeObject(forKey: SettingsKeys.wifiLaunchSuppressedSSID)
+        let defaults = UserDefaults.standard
+        let keys = [SettingsKeys.wifiLaunchSuppressedSSID, SettingsKeys.wiredLaunchSuppressedKeys]
+        guard keys.contains(where: { defaults.object(forKey: $0) != nil }) else { return }
+        keys.forEach { defaults.removeObject(forKey: $0) }
         CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
     }
 
@@ -174,13 +183,17 @@ enum WiFiLaunchAgent {
 
         let previousSuppressed = defaults.string(forKey: SettingsKeys.wifiLaunchSuppressedSSID)
         var updatedSuppressed = previousSuppressed
+        let previousWiredSuppressed = defaults.stringArray(forKey: SettingsKeys.wiredLaunchSuppressedKeys) ?? []
+        var updatedWiredSuppressed = previousWiredSuppressed
 
         let decision = policy.evaluateStep(
             wifiOnlyLaunch: defaults.bool(forKey: SettingsKeys.wifiOnlyLaunch),
             poweredOn: poweredOn,
             rawSSID: rawSSID,
             profiles: profiles,
+            activeWired: WiredInterfaceScanner.activeInterfaces(),
             suppressedSSID: &updatedSuppressed,
+            suppressedWiredKeys: &updatedWiredSuppressed,
             isInitialEvent: isInitialEvent,
             now: now,
             performLaunch: {
@@ -188,10 +201,10 @@ enum WiFiLaunchAgent {
                 if NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
                     .contains(where: { $0.processIdentifier != getpid() }) {
                     // `open` on a running app would send a reopen event and pop the dashboard.
-                    return "bound Wi-Fi, app already running"
+                    return "bound network, app already running"
                 }
                 let status = run("/usr/bin/open", ["-g", Bundle.main.bundleURL.path, "--args", launchedByTriggerArgument])
-                return status == 0 ? "bound Wi-Fi, launched app" : "bound Wi-Fi, open failed (\(status))"
+                return status == 0 ? "bound network, launched app" : "bound network, open failed (\(status))"
             }
         )
 
@@ -200,6 +213,13 @@ enum WiFiLaunchAgent {
                 defaults.set(updatedSuppressed, forKey: SettingsKeys.wifiLaunchSuppressedSSID)
             } else {
                 defaults.removeObject(forKey: SettingsKeys.wifiLaunchSuppressedSSID)
+            }
+        }
+        if updatedWiredSuppressed != previousWiredSuppressed {
+            if updatedWiredSuppressed.isEmpty {
+                defaults.removeObject(forKey: SettingsKeys.wiredLaunchSuppressedKeys)
+            } else {
+                defaults.set(updatedWiredSuppressed, forKey: SettingsKeys.wiredLaunchSuppressedKeys)
             }
         }
 

@@ -305,6 +305,67 @@ class RouterViewModelTest {
         assertEquals(8, totalProbeCalls)
         assertEquals(2, wifi.refreshCount)
     }
+
+    @Test
+    fun shutdownIsMutuallyExclusiveWithReconnectAndClearsSnapshotOnSuccess() = runTest {
+        val p1 = RouterProfile(id = "p1", name = "默认路由器", routerUrlString = "http://192.168.8.1")
+        val profileRepo = FakeProfileRepo(StoredAppSettings(profiles = listOf(p1), activeProfileId = "p1"))
+        val credRepo = FakeCredentialRepo(mutableMapOf("p1" to "pw1"))
+        val wifi = FakeWifiMonitor(WifiLanState(isWifiConnected = true, gatewayIpv4 = "192.168.8.1"))
+        val backend = FakeRouterBackend(wanIpv4 = "100.64.0.1")
+
+        val vm = RouterViewModel(
+            profileRepo = profileRepo,
+            credentialRepo = credRepo,
+            wifiMonitor = wifi,
+            clientFactory = { cfg, pw ->
+                ZteRouterClient(
+                    config = cfg,
+                    password = pw,
+                    transport = { req -> backend.handleSuspending(req) },
+                    clockMs = { testScheduler.currentTime },
+                    delayFn = { delay(it) }
+                )
+            },
+            clockMs = { testScheduler.currentTime },
+            delayFn = { delay(it) },
+            externalScope = backgroundScope
+        )
+        runCurrent()
+        vm.refreshNow(silent = false)
+        assertNotNull(vm.uiState.value.snapshot)
+
+        // A reconnect in flight blocks the shutdown, and vice versa.
+        backend.holdNextReconnect = true
+        vm.triggerReconnectWan()
+        runCurrent()
+        assertTrue(vm.uiState.value.isReconnectingWan)
+        vm.shutdownDeviceNow()
+        assertEquals(0, backend.shutdownCount)
+        assertFalse(vm.uiState.value.isShuttingDown)
+        backend.holdNextReconnect = false
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertFalse(vm.uiState.value.isReconnectingWan)
+
+        backend.holdNextShutdown = true
+        vm.triggerShutdownDevice()
+        runCurrent()
+        assertTrue(vm.uiState.value.isShuttingDown)
+        val disconnectsBefore = backend.disconnectCount
+        vm.reconnectWanNow()
+        assertEquals(disconnectsBefore, backend.disconnectCount)
+        backend.holdNextShutdown = false
+        advanceTimeBy(1_000L)
+        runCurrent()
+
+        assertEquals(1, backend.shutdownCount)
+        assertFalse(vm.uiState.value.isShuttingDown)
+        assertEquals(null, vm.uiState.value.snapshot)
+        assertTrue(vm.uiState.value.signalHistory.isEmpty())
+        assertEquals(null, vm.uiState.value.lastError)
+        assertEquals("已发送关机指令，路由器即将关机", vm.uiState.value.statusToast)
+    }
 }
 
 private class FakeProfileRepo(initial: StoredAppSettings) : ProfileRepository {
@@ -350,6 +411,21 @@ private class FakeRouterBackend(
     private var wanConnected = true
     private var postReconnectStatusFetches = 0
     private var reconnected = false
+    var shutdownCount = 0
+    var disconnectCount = 0
+    /** While set, the matching POST suspends until cleared, so a test can observe the in-flight state. */
+    @Volatile var holdNextReconnect = false
+    @Volatile var holdNextShutdown = false
+
+    suspend fun handleSuspending(request: RouterHttpRequest): RouterHttpResponse {
+        val body = request.body?.toString(Charsets.UTF_8).orEmpty()
+        while ((holdNextReconnect && body.contains("goformId=DISCONNECT_NETWORK")) ||
+            (holdNextShutdown && body.contains("goformId=SHUTDOWN_DEVICE"))
+        ) {
+            delay(50L)
+        }
+        return handle(request)
+    }
 
     fun handle(request: RouterHttpRequest): RouterHttpResponse {
         if (request.method == "GET") {
@@ -417,7 +493,11 @@ private class FakeRouterBackend(
         val body = request.body?.toString(Charsets.UTF_8).orEmpty()
         when {
             body.contains("goformId=LOGIN") -> loggedIn = true
-            body.contains("goformId=DISCONNECT_NETWORK") -> wanConnected = false
+            body.contains("goformId=DISCONNECT_NETWORK") -> {
+                wanConnected = false
+                disconnectCount += 1
+            }
+            body.contains("goformId=SHUTDOWN_DEVICE") -> shutdownCount += 1
             body.contains("goformId=CONNECT_NETWORK") -> {
                 wanConnected = true
                 reconnected = true

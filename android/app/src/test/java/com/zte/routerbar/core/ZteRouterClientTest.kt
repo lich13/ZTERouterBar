@@ -220,6 +220,36 @@ class ZteRouterClientTest {
         )
     }
 
+    @Test
+    fun shutdownDevicePostsShutdownWithAdAndRetriesOnceAfterKickedSession() = runTest {
+        val config = RouterEndpointConfig.parse("http://192.168.8.1")
+        val transport = MockRouterTransport()
+        val client = ZteRouterClient(config = config, password = "fixture-password", transport = transport, delayFn = {})
+
+        client.shutdownDevice()
+        val forms = postedForms(transport.capturedRequests)
+        assertEquals(listOf("LOGIN", "SHUTDOWN_DEVICE"), forms.map { it["goformId"] })
+        assertEquals(64, forms.last()["AD"].orEmpty().length)
+        assertEquals("false", forms.last()["isTest"])
+
+        val kicked = MockRouterTransport(failFirstShutdown = true)
+        val retryClient = ZteRouterClient(config = config, password = "fixture-password", transport = kicked, delayFn = {})
+        retryClient.shutdownDevice()
+        assertEquals(
+            listOf("LOGIN", "SHUTDOWN_DEVICE", "LOGIN", "SHUTDOWN_DEVICE"),
+            postedForms(kicked.capturedRequests).map { it["goformId"] }
+        )
+    }
+
+    private fun postedForms(requests: List<RouterHttpRequest>): List<Map<String, String>> =
+        requests.filter { it.method == "POST" && it.body != null }.map { req ->
+            req.body!!.toString(Charsets.UTF_8).split("&").mapNotNull { pair ->
+                val idx = pair.indexOf('=')
+                if (idx <= 0) null else URLDecoder.decode(pair.substring(0, idx), Charsets.UTF_8.name()) to
+                    URLDecoder.decode(pair.substring(idx + 1), Charsets.UTF_8.name())
+            }.toMap()
+        }
+
     private fun loginPostCount(requests: List<RouterHttpRequest>): Int =
         requests.count { req ->
             req.method == "POST" && req.body?.toString(Charsets.UTF_8)?.contains("goformId=LOGIN") == true
@@ -230,7 +260,8 @@ internal class MockRouterTransport(
     private val rejectLogin: Boolean = false,
     private var simulateKickedOutBeforeDisconnect: Boolean = false,
     simulateDuplicateUntilLogout: Boolean = false,
-    private val omitLoginfoInStatusQuery: Boolean = false
+    private val omitLoginfoInStatusQuery: Boolean = false,
+    private var failFirstShutdown: Boolean = false
 ) : RouterHttpTransport {
     val capturedRequests = mutableListOf<RouterHttpRequest>()
     private var loggedIn = false
@@ -344,6 +375,15 @@ internal class MockRouterTransport(
             "CONNECT_NETWORK" -> {
                 wanConnected = true
                 "success"
+            }
+            "SHUTDOWN_DEVICE" -> {
+                if (failFirstShutdown) {
+                    failFirstShutdown = false
+                    loggedIn = false
+                    "failure"
+                } else {
+                    "success"
+                }
             }
             else -> "success"
         }

@@ -349,6 +349,20 @@ public actor ZTERouterClient {
         return WANConnectionState(pppStatus: finalDict["ppp_status"] ?? "")
     }
 
+    // MARK: - Device Power
+
+    /// Sends `SHUTDOWN_DEVICE` (the web UI's power-off action). The router answers before powering off.
+    public func shutdownDevice() async throws {
+        try await ensureAuthenticated(reclaimIfDuplicate: true)
+        do {
+            try await sendAuthenticatedSetCommand(goformId: "SHUTDOWN_DEVICE", extraParams: [])
+        } catch ZTERouterError.commandFailed {
+            // Session may have been kicked out right before POST; force re-login and retry once.
+            try await login(reclaimIfDuplicate: true)
+            try await sendAuthenticatedSetCommand(goformId: "SHUTDOWN_DEVICE", extraParams: [])
+        }
+    }
+
     // MARK: - Low-level GoForm Plumbing
 
     private func sendAuthenticatedSetCommand(

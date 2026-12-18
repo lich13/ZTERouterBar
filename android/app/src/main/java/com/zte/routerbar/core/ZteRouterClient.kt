@@ -83,6 +83,17 @@ class ZteRouterClient(
         setInternetConnectedLocked(connect, waitUntilSettled)
     }
 
+    /** Powers the router off (`SHUTDOWN_DEVICE`); it only comes back when switched on at the device. */
+    suspend fun shutdownDevice() = opMutex.withLock {
+        ensureAuthenticatedLocked(reclaimIfDuplicate = true)
+        try {
+            sendAuthenticatedSetCommandLocked("SHUTDOWN_DEVICE", emptyList())
+        } catch (_: ZteRouterException.CommandFailed) {
+            loginLocked(reclaimIfDuplicate = true)
+            sendAuthenticatedSetCommandLocked("SHUTDOWN_DEVICE", emptyList())
+        }
+    }
+
     // MARK: - Serialized Protocol Implementation
 
     private suspend fun checkLoggedInLocked(): Boolean {

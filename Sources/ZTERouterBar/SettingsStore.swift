@@ -32,6 +32,7 @@ enum SettingsKeys {
     static let watchdogDefaultsVersion = "zte.router.watchdogDefaultsVersion"
     static let wifiOnlyLaunch = "zte.router.wifiOnlyLaunch"
     static let wifiLaunchSuppressedSSID = "zte.router.wifiLaunchSuppressedSSID"
+    static let wiredLaunchSuppressedKeys = "zte.router.wiredLaunchSuppressedKeys"
 }
 
 @MainActor

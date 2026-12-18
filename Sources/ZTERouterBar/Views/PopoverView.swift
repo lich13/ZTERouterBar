@@ -190,6 +190,20 @@ struct PopoverView: View {
                 .background(.quaternary.opacity(0.45), in: Capsule())
                 .layoutPriority(1)
                 .help(viewModel.matchedProfileForCurrentWiFi != nil ? "已自动匹配当前 Wi-Fi 配置" : "当前 Wi-Fi 未绑定配置，可在设置中一键绑定")
+            } else if let wired = boundWiredInterface {
+                HStack(spacing: 4) {
+                    Image(systemName: "cable.connector")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                    Text(wired.displayName.isEmpty ? wired.bsdName : wired.displayName)
+                        .font(.caption2)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(.quaternary.opacity(0.45), in: Capsule())
+                .layoutPriority(1)
+                .help("已按以太网卡自动匹配配置")
             } else if !viewModel.wifiMonitor.isLocationAuthorized {
                 Button {
                     viewModel.wifiMonitor.requestLocationPermission()
@@ -206,6 +220,12 @@ struct PopoverView: View {
                 .help("macOS 需要定位权限以读取当前连接的 Wi-Fi 名称")
             }
         }
+    }
+
+    /// An active wired interface bound to the matched profile, shown when there is no Wi-Fi name.
+    private var boundWiredInterface: WiredInterfaceIdentity? {
+        guard let profile = viewModel.matchedProfileForCurrentNetwork else { return nil }
+        return viewModel.activeWiredInterfaces(boundTo: profile).first
     }
 
     private func keychainAccessPromptCard(_ issue: ProfileCredentialIssue) -> some View {
@@ -408,7 +428,7 @@ struct PopoverView: View {
                     get: { viewModel.isWatchdogRunning },
                     set: { on in
                         if on && !viewModel.isWatchdogRunning {
-                            viewModel.startWatchdog()
+                            viewModel.startWatchdog(userInitiated: true)
                         } else if !on && viewModel.isWatchdogRunning {
                             viewModel.stopWatchdog(userInitiated: true)
                         }
@@ -572,12 +592,28 @@ struct PopoverView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
+                Button {
+                    Task { await viewModel.shutdownRouter() }
+                } label: {
+                    if viewModel.isShuttingDownRouter {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label("关机", systemImage: "power")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(.red)
+                .disabled(!viewModel.isCredentialReady || viewModel.isShuttingDownRouter
+                    || viewModel.isReconnectingWAN || viewModel.watchdogPhase == .reconnecting)
+                .help("立即关闭路由器（关机后需在设备上手动开机）")
+
                 Spacer()
 
                 Button {
                     onQuit()
                 } label: {
-                    Image(systemName: "power")
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
                 }
                 .buttonStyle(.borderless)
                 .help("退出 ZTERouterBar")

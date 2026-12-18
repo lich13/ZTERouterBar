@@ -523,9 +523,31 @@ private fun WanReconnectHeroCard(
                     }
                 }
 
+                IconButton(
+                    onClick = { viewModel.triggerShutdownDevice() },
+                    enabled = !uiState.isShuttingDown && !uiState.isReconnectingWan
+                ) {
+                    if (uiState.isShuttingDown) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = AppIcons.Power,
+                            contentDescription = "关机",
+                            tint = MaterialTheme.colorScheme.error.copy(
+                                alpha = if (uiState.isReconnectingWan) 0.38f else 1f
+                            ),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
                 Button(
                     onClick = { viewModel.triggerReconnectWan() },
-                    enabled = !uiState.isReconnectingWan,
+                    enabled = !uiState.isReconnectingWan && !uiState.isShuttingDown,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isConnected) {
                             MaterialTheme.colorScheme.primary
