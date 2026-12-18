@@ -752,10 +752,18 @@ final class RouterViewModel {
 
     func selectProfile(_ profileID: UUID, announce: String? = nil) {
         guard settings.profiles.contains(where: { $0.id == profileID }) else { return }
+        var resumeAfterShutdownWait = false
         if routerShutdownState.profileID != profileID {
+            switch routerShutdownState {
+            case let .awaitingOffline(_, resume), let .awaitingOnline(_, resume):
+                // Switching to another router ends the wait; carry the paused watchdog over to it.
+                resumeAfterShutdownWait = resume
+            case .none:
+                break
+            }
             routerShutdownState = .none
         }
-        let wasWatchdogRunning = isWatchdogRunning || watchdogPausedForUnboundWiFi
+        let wasWatchdogRunning = isWatchdogRunning || watchdogPausedForUnboundWiFi || resumeAfterShutdownWait
         watchdogPausedForUnboundWiFi = false
         credentialState.noteProfileSelected()
         settings.activeProfileID = profileID
