@@ -167,7 +167,9 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
     public var failureWindowSec: Int
     /// Interval between full re-probes while confirming a failure.
     public var recheckIntervalSec: Int
-    /// Quiet period after a reconnect: no probing, no verdict, no reconnect.
+    /// Post-reconnect verification limit (JSON key kept from the old "grace" setting): after a reconnect the
+    /// watchdog re-probes every endpoint until one healthy round, and only once this many seconds have passed
+    /// with at least two full failing rounds does it redial again (or cool down).
     public var postReconnectGraceSec: Int
     public var maxConsecutiveReconnects: Int
     public var cooldownSec: Int
@@ -177,13 +179,13 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
 
     public static let defaultFailureWindowSec = 15
     public static let defaultRecheckIntervalSec = 5
-    public static let defaultPostReconnectGraceSec = 180
+    public static let defaultPostReconnectGraceSec = 60
     public static let defaultMaxConsecutiveReconnects = 3
     public static let defaultCooldownSec = 300
 
     public static let failureWindowRange = 10...600
     public static let recheckIntervalRange = 1...60
-    public static let postReconnectGraceRange = 0...600
+    public static let postReconnectGraceRange = 20...600
     public static let maxConsecutiveReconnectsRange = 1...10
     public static let cooldownRange = 10...600
 
@@ -261,9 +263,20 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
     /// One-time migration of persisted configs. Versions below 4 predate per-endpoint seconds and
     /// `/test/generate_204`; versions below 5 predate the sustained-failure window and still carry
     /// the old hair-trigger defaults (661313 weight 3, 3s recheck, 60s cooldown); versions below 6
-    /// predate the Telegram preset; versions below 7 predate the 15s window / 180s grace / 10s timeout defaults.
+    /// predate the Telegram preset; versions below 7 predate the 15s window / 180s grace / 10s timeout defaults;
+    /// versions below 8 still carry the 180s blind grace, which became the 60s post-reconnect verification limit.
     public func migratingLegacyDefaults(fromVersion version: Int) -> WatchdogConfig {
-        guard version < 7 else { return clamped() }
+        var copy = version < 7 ? migratingPreV7Defaults(fromVersion: version) : self
+        if version < 8, copy.postReconnectGraceSec == Self.v7DefaultPostReconnectGraceSec {
+            copy.postReconnectGraceSec = WatchdogConfig.defaultPostReconnectGraceSec
+        }
+        return copy.clamped()
+    }
+
+    /// The defaults-version-7 grace default; the pre-v7 rules still land on it before the v8 step runs.
+    private static let v7DefaultPostReconnectGraceSec = 180
+
+    private func migratingPreV7Defaults(fromVersion version: Int) -> WatchdogConfig {
         var copy = self
         if version < 4 {
             let currentURLs = copy.endpoints.map(\.urlString)
@@ -308,7 +321,7 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
             copy.failureWindowSec = WatchdogConfig.defaultFailureWindowSec
         }
         if copy.postReconnectGraceSec == 45 || copy.postReconnectGraceSec == 300 {
-            copy.postReconnectGraceSec = WatchdogConfig.defaultPostReconnectGraceSec
+            copy.postReconnectGraceSec = Self.v7DefaultPostReconnectGraceSec
         }
         let presetURLSet = Set(WatchdogEndpoint.defaultPresets.map(\.urlString))
         for idx in copy.endpoints.indices where presetURLSet.contains(copy.endpoints[idx].urlString) {
@@ -316,7 +329,7 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
                 copy.endpoints[idx].timeoutSec = WatchdogEndpoint.defaultTimeoutSec
             }
         }
-        return copy.clamped()
+        return copy
     }
 
     /// Returns a copy keeping current endpoints while restoring all strategy and timing parameters to defaults.
@@ -341,6 +354,9 @@ public struct EndpointProbeOutcome: Equatable, Identifiable, Sendable {
     public let elapsedMs: Int
     public let errorMessage: String?
     public let checkedAt: Date
+    /// The probe failed because this Mac has no usable network at all (e.g. `URLError.notConnectedToInternet`),
+    /// which says nothing about the router's WAN link.
+    public let isLocalNetworkDown: Bool
 
     public init(
         id: UUID,
@@ -351,7 +367,8 @@ public struct EndpointProbeOutcome: Equatable, Identifiable, Sendable {
         statusCode: Int? = nil,
         elapsedMs: Int = 0,
         errorMessage: String? = nil,
-        checkedAt: Date = Date()
+        checkedAt: Date = Date(),
+        isLocalNetworkDown: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -362,6 +379,7 @@ public struct EndpointProbeOutcome: Equatable, Identifiable, Sendable {
         self.elapsedMs = elapsedMs
         self.errorMessage = errorMessage
         self.checkedAt = checkedAt
+        self.isLocalNetworkDown = isLocalNetworkDown
     }
 }
 
@@ -370,7 +388,8 @@ public enum WatchdogPhase: Equatable, Sendable {
     case monitoring
     case confirming(elapsedSec: Int, windowSec: Int)
     case reconnecting
-    case settling(seconds: Int)
+    /// Re-probing after a reconnect until a healthy round, for up to `windowSec` (the verification limit).
+    case verifying(elapsedSec: Int, windowSec: Int)
     case coolingDown(seconds: Int)
     case paused(reason: String)
 
@@ -384,8 +403,8 @@ public enum WatchdogPhase: Equatable, Sendable {
             return "异常确认中 (\(elapsedSec)/\(windowSec)s)"
         case .reconnecting:
             return "正在自动重连外网…"
-        case let .settling(seconds):
-            return "重连后保护期 (\(seconds)s)"
+        case let .verifying(elapsedSec, windowSec):
+            return "重连后验证中 (\(elapsedSec)/\(windowSec)s)"
         case let .coolingDown(seconds):
             return "连续重连冷却 (\(seconds)s)"
         case let .paused(reason):
@@ -428,5 +447,7 @@ public enum WatchdogEvent: Sendable {
     case autoReconnectTriggered(reason: String)
     case autoReconnectFinished(state: WANConnectionState)
     case autoReconnectFailed(reason: String)
+    /// Outcome of the post-reconnect verification: a healthy round within the limit, or still failing after it.
+    case reconnectVerified(recovered: Bool, elapsedSec: Int)
     case log(WatchdogLogEntry)
 }

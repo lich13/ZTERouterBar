@@ -62,8 +62,24 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
         } catch is ProbeTimeoutError {
             return makeOutcome(endpoint, urlString: trimmedURL, reachable: false, elapsedMs: elapsedMs, errorMessage: "请求超时 (\(timeoutSec)s)")
         } catch {
-            return makeOutcome(endpoint, urlString: trimmedURL, reachable: false, elapsedMs: elapsedMs, errorMessage: error.localizedDescription)
+            return makeOutcome(
+                endpoint,
+                urlString: trimmedURL,
+                reachable: false,
+                elapsedMs: elapsedMs,
+                errorMessage: error.localizedDescription,
+                isLocalNetworkDown: Self.isLocalNetworkDownError(error)
+            )
         }
+    }
+
+    /// True when the request failed because this Mac itself has no network (NSURLErrorNotConnectedToInternet).
+    public static func isLocalNetworkDownError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            return urlError.code == .notConnectedToInternet
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorNotConnectedToInternet
     }
 
     /// Enforces a hard suspending-clock ceiling so DNS or TLS stalls never exceed `endpoint.timeoutSec`
@@ -94,7 +110,8 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
         reachable: Bool,
         statusCode: Int? = nil,
         elapsedMs: Int = 0,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        isLocalNetworkDown: Bool = false
     ) -> EndpointProbeOutcome {
         EndpointProbeOutcome(
             id: endpoint.id,
@@ -104,7 +121,8 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
             reachable: reachable,
             statusCode: statusCode,
             elapsedMs: elapsedMs,
-            errorMessage: errorMessage
+            errorMessage: errorMessage,
+            isLocalNetworkDown: isLocalNetworkDown
         )
     }
 
