@@ -185,13 +185,15 @@ enum WiFiLaunchAgent {
         var updatedSuppressed = previousSuppressed
         let previousWiredSuppressed = defaults.stringArray(forKey: SettingsKeys.wiredLaunchSuppressedKeys) ?? []
         var updatedWiredSuppressed = previousWiredSuppressed
+        // Nil on a failed query: no wired launch this tick, and the quit holds stay as they are.
+        let wiredScan = WiredInterfaceScanner.scan()
 
         let decision = policy.evaluateStep(
             wifiOnlyLaunch: defaults.bool(forKey: SettingsKeys.wifiOnlyLaunch),
             poweredOn: poweredOn,
             rawSSID: rawSSID,
             profiles: profiles,
-            activeWired: WiredInterfaceScanner.activeInterfaces(),
+            activeWired: wiredScan?.active ?? [],
             suppressedSSID: &updatedSuppressed,
             suppressedWiredKeys: &updatedWiredSuppressed,
             isInitialEvent: isInitialEvent,
@@ -215,7 +217,7 @@ enum WiFiLaunchAgent {
                 defaults.removeObject(forKey: SettingsKeys.wifiLaunchSuppressedSSID)
             }
         }
-        if updatedWiredSuppressed != previousWiredSuppressed {
+        if wiredScan != nil, updatedWiredSuppressed != previousWiredSuppressed {
             if updatedWiredSuppressed.isEmpty {
                 defaults.removeObject(forKey: SettingsKeys.wiredLaunchSuppressedKeys)
             } else {

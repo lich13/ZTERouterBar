@@ -46,9 +46,10 @@ final class WiFiNetworkMonitor: NSObject, CLLocationManagerDelegate, CWEventDele
     override init() {
         self.authorizationStatus = locationManager.authorizationStatus
         self.isWiFiPoweredOn = wifiClient.interface()?.powerOn() ?? false
-        let wired = WiredInterfaceScanner.scan()
-        self.activeWiredInterfaces = wired.active
-        self.addressedWiredInterfaces = wired.active.filter { wired.ipv4Names.contains($0.bsdName) }
+        if let wired = WiredInterfaceScanner.scan() {
+            self.activeWiredInterfaces = wired.active
+            self.addressedWiredInterfaces = wired.active.filter { wired.ipv4Names.contains($0.bsdName) }
+        }
         super.init()
         locationManager.delegate = self
         wifiClient.delegate = self
@@ -141,7 +142,8 @@ final class WiFiNetworkMonitor: NSObject, CLLocationManagerDelegate, CWEventDele
 
     /// Rescans wired links and reports a change (plug, unplug, link down/up).
     func refreshWiredInterfaces() {
-        let wired = WiredInterfaceScanner.scan()
+        // A failed query keeps the last known links rather than reporting an unplug.
+        guard let wired = WiredInterfaceScanner.scan() else { return }
         let scanned = wired.active
         let addressed = scanned.filter { wired.ipv4Names.contains($0.bsdName) }
         if addressed != addressedWiredInterfaces {

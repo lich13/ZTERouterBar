@@ -41,6 +41,16 @@ public enum ZTERouterError: LocalizedError, Sendable, Equatable {
     }
 }
 
+extension ZTERouterError {
+    /// Like `errorDescription`, minus the raw response body an unparsable reply carries, for persisted logs.
+    public var logSafeDescription: String {
+        if case let .invalidResponse(detail) = self {
+            return "路由器返回数据无法解析（\(detail.utf8.count) 字节）"
+        }
+        return errorDescription ?? "\(self)"
+    }
+}
+
 public struct RouterEndpointConfig: Sendable, Equatable {
     public let baseURL: URL
     public let hashPreference: AuthHashPreference

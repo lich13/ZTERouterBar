@@ -6,54 +6,68 @@ import ZTERouterCore
 /// Lists wired (Ethernet-type) interfaces whose link is up, such as a router tethered over USB.
 /// Used by both the running app and the `--wifi-trigger` launchd job, so it never touches AppKit.
 enum WiredInterfaceScanner {
-    /// Interfaces with a hardware address, of SC type Ethernet (which excludes Wi-Fi and bridges),
-    /// whose link is up and running. An address is not required, so a DHCP renewal or a slow lease
-    /// does not read as an unplug.
-    static func activeInterfaces() -> [WiredInterfaceIdentity] {
-        scan().active
+    struct Scan {
+        /// Link-up interfaces (an address is not required, so a DHCP renewal does not read as an unplug).
+        var active: [WiredInterfaceIdentity]
+        /// BSD names among `active` holding an IPv4 address: the ones worth offering for binding.
+        var ipv4Names: Set<String>
     }
 
-    /// Link-up interfaces, plus the BSD names among them holding an IPv4 address. Only the latter are
-    /// offered for binding: Thunderbolt bridge members and virtual adapters are link-up too.
-    static func scan() -> (active: [WiredInterfaceIdentity], ipv4Names: Set<String>) {
-        let (running, ipv4) = linkState()
-        guard !running.isEmpty else { return ([], []) }
-        let active = allEthernetInterfaces().filter { running.contains($0.bsdName) }
-        return (active, ipv4.intersection(active.map(\.bsdName)))
-    }
-
-    /// Every Ethernet-type interface the system knows, plugged in or not (for display only).
-    static func allEthernetInterfaces() -> [WiredInterfaceIdentity] {
-        guard let interfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return [] }
-        var result: [WiredInterfaceIdentity] = []
+    /// Nil when the system could not be queried, which must not read as "every link is gone".
+    static func scan() -> Scan? {
+        guard let flags = interfaceFlags(),
+              let interfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else {
+            return nil
+        }
+        let store = SCDynamicStoreCreate(nil, "ZTERouterBar.wired-scan" as CFString, nil, nil)
+        var active: [WiredInterfaceIdentity] = []
         for interface in interfaces {
-            guard let type = SCNetworkInterfaceGetInterfaceType(interface) as String?,
-                  type == (kSCNetworkInterfaceTypeEthernet as String),
-                  let bsdName = SCNetworkInterfaceGetBSDName(interface) as String?,
-                  let address = SCNetworkInterfaceGetHardwareAddressString(interface) as String? else {
+            guard let identity = ethernetIdentity(interface),
+                  flags.running.contains(identity.bsdName),
+                  isLinkActive(bsdName: identity.bsdName, store: store) else {
                 continue
             }
-            let identity = WiredInterfaceIdentity(
-                hardwareAddress: address.lowercased(),
-                bsdName: bsdName,
-                displayName: (SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?) ?? bsdName
-            )
-            if identity.key != nil {
-                result.append(identity)
-            }
+            active.append(identity)
         }
-        return result
+        return Scan(active: active, ipv4Names: flags.ipv4.intersection(active.map(\.bsdName)))
     }
 
-    private static func linkState() -> (running: Set<String>, ipv4: Set<String>) {
+    private static func ethernetIdentity(_ interface: SCNetworkInterface) -> WiredInterfaceIdentity? {
+        guard let type = SCNetworkInterfaceGetInterfaceType(interface) as String?,
+              type == (kSCNetworkInterfaceTypeEthernet as String),
+              let bsdName = SCNetworkInterfaceGetBSDName(interface) as String?,
+              let address = SCNetworkInterfaceGetHardwareAddressString(interface) as String? else {
+            return nil
+        }
+        let identity = WiredInterfaceIdentity(
+            hardwareAddress: address.lowercased(),
+            bsdName: bsdName,
+            displayName: (SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?) ?? bsdName
+        )
+        return identity.key == nil ? nil : identity
+    }
+
+    /// `IFF_RUNNING` only means the driver allocated resources: an unplugged cable or an idle
+    /// Thunderbolt port still shows it. The system's `Link` state carries the real carrier.
+    private static func isLinkActive(bsdName: String, store: SCDynamicStore?) -> Bool {
+        guard let store,
+              let link = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(bsdName)/Link" as CFString)
+                as? [String: Any],
+              let active = link["Active"] as? Bool else {
+            return true
+        }
+        return active
+    }
+
+    private static func interfaceFlags() -> (running: Set<String>, ipv4: Set<String>)? {
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return ([], []) }
+        guard getifaddrs(&head) == 0 else { return nil }
         defer { freeifaddrs(head) }
 
         let required = Int32(IFF_UP | IFF_RUNNING)
         var running: Set<String> = []
         var ipv4: Set<String> = []
-        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        var cursor = head
         while let entry = cursor {
             let flags = Int32(bitPattern: entry.pointee.ifa_flags)
             if flags & required == required, flags & Int32(IFF_LOOPBACK) == 0 {

@@ -190,7 +190,12 @@ private final class WatchdogSession {
     private var nextDueSec: [UUID: Int]
     /// Simulated clock: sleep seconds only (probe time is added to window/verification counters separately).
     private var timelineSec = 0
-    private var warmupUntilSec = 0
+    /// Probe time spent, in milliseconds (clamped per round like `probeSeconds`); with `timelineSec` it
+    /// approximates wall time, so the warm-up is not stretched by slow probes.
+    private var probeElapsedMs = 0
+    private var warmupUntilMs = 0
+
+    private var elapsedEstimateMs: Int { timelineSec * 1000 + probeElapsedMs }
 
     init(
         runner: WatchdogRunner,
@@ -271,7 +276,7 @@ private final class WatchdogSession {
                 try await waitForLocalNetwork()
                 continue
             }
-            if timelineSec < warmupUntilSec {
+            if elapsedEstimateMs < warmupUntilMs {
                 continue
             }
             if let next = try await confirmOutage() {
@@ -349,7 +354,7 @@ private final class WatchdogSession {
             return .verify
         } catch let routerError as ZTERouterError where Self.blocksRetry(routerError) {
             // Retrying cannot help until the user fixes the session or credentials.
-            let reason = routerError.localizedDescription
+            let reason = routerError.logSafeDescription
             await onEvent(.phaseChanged(.paused(reason: reason)))
             await onEvent(.autoReconnectFailed(reason: reason))
             await log(.error, "无法执行重连：\(reason)")
@@ -358,7 +363,7 @@ private final class WatchdogSession {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            let reason = error.localizedDescription
+            let reason = (error as? ZTERouterError)?.logSafeDescription ?? error.localizedDescription
             await onEvent(.autoReconnectFailed(reason: reason))
             await log(.error, (error is ZTERouterError ? "路由器重连异常：" : "重连异常：") + reason)
             // The command may have reached the router before the reply was lost, so the attempt still counts.
@@ -407,6 +412,17 @@ private final class WatchdogSession {
         case let .stillFailing(elapsedSec):
             await onEvent(.reconnectVerified(recovered: false, elapsedSec: elapsedSec))
             await log(.warning, "重连后 \(elapsedSec)s 仍不通")
+            guard config.autoReconnectEnabled else {
+                // Only reachable after a manual reconnect: with auto reconnect off, never redial on our own.
+                consecutiveReconnects = 0
+                if !notifiedThisOutage {
+                    notifiedThisOutage = true
+                    await onEvent(.probeFailureDetected(reason: "重连后 \(elapsedSec)s 仍不通"))
+                }
+                await log(.warning, "自动重连未开启，不再重拨，继续监测")
+                await onEvent(.phaseChanged(.monitoring))
+                return .monitor
+            }
             if consecutiveReconnects >= config.maxConsecutiveReconnects {
                 try await coolDown()
                 return .monitor
@@ -425,18 +441,19 @@ private final class WatchdogSession {
             "重连完成，进入重连后验证：\(WatchdogRunner.settleSec)s 后全量探测，之后每 \(config.recheckIntervalSec)s 一轮，"
                 + "\(windowSec)s 内恢复即通过"
         )
-        var elapsedSec = 0
+        var elapsedMs = 0
+        var elapsedSec: Int { elapsedMs / 1000 }
         var rounds = 0
         var pauseSec = WatchdogRunner.settleSec
         while true {
             await onEvent(.phaseChanged(.verifying(elapsedSec: elapsedSec, windowSec: windowSec)))
             try await sleepSeconds(pauseSec)
-            elapsedSec += pauseSec
+            elapsedMs += pauseSec * 1000
             pauseSec = config.recheckIntervalSec
 
             let round = await probe(endpoints)
             rounds += 1
-            elapsedSec += probeSeconds(round)
+            elapsedMs += probeMilliseconds(round)
             let healthy = WatchdogEvaluator.isHealthy(outcomes: round, policy: config.triggerPolicy)
             await logRound(snapshot: round, probed: round, healthy: healthy, verdictLabel: "验证轮")
             if healthy {
@@ -463,8 +480,8 @@ private final class WatchdogSession {
 
     // MARK: - Local network and warm-up
 
-    /// Holds all judging (no notification, no redial, no reconnect counting) until a full round
-    /// has no local-network-down failure, then warms up before monitoring resumes.
+    /// Holds all judging (no notification, no redial, no reconnect counting) while every failure of a
+    /// full round is "this Mac has no network", then warms up before monitoring resumes.
     private func waitForLocalNetwork() async throws {
         await log(.warning, "本机网络未连接，暂停判定")
         await onEvent(.phaseChanged(.paused(reason: "本机网络未连接，等待恢复")))
@@ -472,12 +489,18 @@ private final class WatchdogSession {
             try await sleepSeconds(config.recheckIntervalSec)
             let round = await probe(endpoints)
             let healthy = WatchdogEvaluator.isHealthy(outcomes: round, policy: config.triggerPolicy)
-            if round.contains(where: \.isLocalNetworkDown) {
+            if WatchdogEvaluator.failuresAreAllLocalNetworkDown(round) {
                 // Keep the UI current without flooding the log while the Mac is offline.
                 await onEvent(.probeRoundCompleted(round, overallHealthy: healthy))
                 continue
             }
             await logRound(snapshot: round, probed: round, healthy: healthy, verdictLabel: "本轮判定")
+            if healthy {
+                // The outage behind any earlier redial is over; a later one starts from scratch.
+                consecutiveReconnects = 0
+                notifiedThisOutage = false
+                apiFailureStreak = 0
+            }
             break
         }
         await log(.info, "本机网络已恢复")
@@ -486,7 +509,7 @@ private final class WatchdogSession {
     }
 
     private func beginWarmup() async {
-        warmupUntilSec = timelineSec + WatchdogRunner.warmupSec
+        warmupUntilMs = elapsedEstimateMs + WatchdogRunner.warmupSec * 1000
         await log(.info, "暖机 \(WatchdogRunner.warmupSec)s：期间探测失败只记录，不进入确认期")
     }
 
@@ -495,6 +518,7 @@ private final class WatchdogSession {
     /// Probes `targets`, records them in the snapshot and reschedules each on its own interval.
     private func probe(_ targets: [WatchdogEndpoint]) async -> [EndpointProbeOutcome] {
         let outcomes = await runner.probeAll(endpoints: targets, prober: prober)
+        probeElapsedMs += probeMilliseconds(outcomes)
         for outcome in outcomes { latestByID[outcome.id] = outcome }
         for ep in targets { nextDueSec[ep.id] = timelineSec + ep.intervalSec }
         return outcomes
@@ -503,7 +527,11 @@ private final class WatchdogSession {
     /// A round lasts its pause plus its slowest probe, clamped to the max endpoint timeout so any
     /// cross-sleep socket stall can never inflate a single round across a whole window.
     private func probeSeconds(_ outcomes: [EndpointProbeOutcome]) -> Int {
-        min(max(0, (outcomes.map(\.elapsedMs).max() ?? 0) / 1000), maxTimeoutSec)
+        probeMilliseconds(outcomes) / 1000
+    }
+
+    private func probeMilliseconds(_ outcomes: [EndpointProbeOutcome]) -> Int {
+        min(max(0, outcomes.map(\.elapsedMs).max() ?? 0), maxTimeoutSec * 1000)
     }
 
     private func sleepSeconds(_ seconds: Int) async throws {

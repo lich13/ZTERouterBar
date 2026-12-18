@@ -892,6 +892,29 @@ struct ZTERouterCoreTests {
         #expect(await failingRouter.reconnectCount == 0)
         #expect(await failingCollector.verifiedRecovered == [false])
         #expect(await failingCollector.phases.contains(.coolingDown(seconds: 60)))
+
+        // With auto reconnect off, a failed verification of a manual reconnect never redials on its own.
+        let manualOnlyProber = ScriptedProber(roundResults: Array(repeating: false, count: 8))
+        let manualOnlyRouter = MockReconnectRouter()
+        var manualOnly = cfg
+        manualOnly.autoReconnectEnabled = false
+        manualOnly.postReconnectGraceSec = 20
+        let manualOnlyCollector = PhaseCollector()
+        let manualOnlyTask = Task {
+            await WatchdogRunner(sleep: Self.fastSleep).run(
+                config: manualOnly, prober: manualOnlyProber, router: manualOnlyRouter, startInVerification: true
+            ) { event in
+                await manualOnlyCollector.record(event)
+            }
+        }
+        await Self.waitUntil { await manualOnlyProber.completedRounds >= 7 }
+        manualOnlyTask.cancel()
+        await manualOnlyTask.value
+
+        #expect(await manualOnlyRouter.reconnectCount == 0)
+        #expect(await manualOnlyCollector.verifiedRecovered == [false])
+        #expect(await manualOnlyCollector.logMessages.contains("自动重连未开启，不再重拨，继续监测"))
+        #expect(!(await manualOnlyCollector.phases.contains(.reconnecting)))
     }
 
     @Test("Defaults v8 migration: only the untouched 180s grace becomes the 60s verification limit")

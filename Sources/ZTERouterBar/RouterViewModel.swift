@@ -20,17 +20,38 @@ enum LaunchMode: String, CaseIterable, Identifiable {
 }
 
 /// Progress of a power-off command until the router is seen offline and then back online.
+/// `resumeWatchdog` is the intent to restart the watchdog once the router is back.
 enum RouterShutdownState: Equatable {
     case none
-    case awaitingOffline(profileID: UUID, resumeWatchdog: Bool)
+    case sending(profileID: UUID, resumeWatchdog: Bool)
+    case awaitingOffline(profileID: UUID, resumeWatchdog: Bool, since: Date)
     case awaitingOnline(profileID: UUID, resumeWatchdog: Bool)
 
     var profileID: UUID? {
         switch self {
         case .none: nil
-        case let .awaitingOffline(id, _), let .awaitingOnline(id, _): id
+        case let .sending(id, _), let .awaitingOffline(id, _, _), let .awaitingOnline(id, _): id
         }
     }
+
+    var resumeWatchdog: Bool {
+        switch self {
+        case .none: false
+        case let .sending(_, resume), let .awaitingOffline(_, resume, _), let .awaitingOnline(_, resume): resume
+        }
+    }
+
+    func withResumeWatchdog(_ resume: Bool) -> RouterShutdownState {
+        switch self {
+        case .none: .none
+        case let .sending(id, _): .sending(profileID: id, resumeWatchdog: resume)
+        case let .awaitingOffline(id, _, since): .awaitingOffline(profileID: id, resumeWatchdog: resume, since: since)
+        case let .awaitingOnline(id, _): .awaitingOnline(profileID: id, resumeWatchdog: resume)
+        }
+    }
+
+    /// A router still answering this long after the command evidently did not power off.
+    static let offlineDeadline: TimeInterval = 120
 }
 
 @MainActor
@@ -283,9 +304,13 @@ final class RouterViewModel {
 
     /// `startInVerification` restarts the runner in post-reconnect verification (after a manual reconnect).
     func startWatchdog(userInitiated: Bool = false, startInVerification: Bool = false) {
-        if userInitiated {
-            routerShutdownState = .none
-        } else if routerShutdownState != .none || isShuttingDownRouter {
+        if routerShutdownState != .none {
+            if userInitiated {
+                // Only record the intent: redialing a router that is powering off cannot help.
+                routerShutdownState = routerShutdownState.withResumeWatchdog(true)
+                userStoppedWatchdog = false
+                showToast("路由器关机中，重新上线后自动启动守护")
+            }
             watchdogPhase = .paused(reason: "路由器已关机，待重新上线后恢复")
             return
         }
@@ -344,7 +369,7 @@ final class RouterViewModel {
                         if self.credentialState.isSystemSleeping {
                             return "系统正在休眠，跳过本次自动重连"
                         }
-                        if self.isShuttingDownRouter || self.routerShutdownState != .none {
+                        if self.routerShutdownState != .none {
                             return "路由器关机中，跳过自动重连"
                         }
                         self.wifiMonitor.refreshSSID(scheduleFollowUpIfNil: false)
@@ -402,6 +427,7 @@ final class RouterViewModel {
 
     func stopWatchdog(userInitiated: Bool = true) {
         if userInitiated {
+            routerShutdownState = routerShutdownState.withResumeWatchdog(false)
             userStoppedWatchdog = true
             watchdogPausedForUnboundWiFi = false
             credentialState.noteUserStoppedWatchdog()
@@ -692,6 +718,13 @@ final class RouterViewModel {
 
     /// A wired link came up or went away: re-evaluate the bound-network lifecycle and the matched profile.
     private func handleWiredInterfacesChanged() {
+        if let waitingID = routerShutdownState.profileID,
+           let waiting = settings.profiles.first(where: { $0.id == waitingID }),
+           !waiting.wiredInterfaces.isEmpty,
+           activeWiredInterfaces(boundTo: waiting).isEmpty {
+            // The router's own USB/Ethernet link dropped: it went down.
+            noteShutdownRouterNetworkLost()
+        }
         let wasSuspendedForUnbound = isActivitySuspendedForUnboundWiFi
         evaluateLeaveQuit(syncResumeNow: false)
         guard !wifiLifecycle.isSuspendedOutsideBoundWiFi else { return }
@@ -754,19 +787,17 @@ final class RouterViewModel {
         }
     }
 
+    /// Switching to another router ends a shutdown wait; returns whether the paused watchdog comes along.
+    private func releaseShutdownWait(switchingTo profileID: UUID) -> Bool {
+        guard let waitingID = routerShutdownState.profileID, waitingID != profileID else { return false }
+        let resume = routerShutdownState.resumeWatchdog
+        routerShutdownState = .none
+        return resume
+    }
+
     func selectProfile(_ profileID: UUID, announce: String? = nil) {
         guard settings.profiles.contains(where: { $0.id == profileID }) else { return }
-        var resumeAfterShutdownWait = false
-        if routerShutdownState.profileID != profileID {
-            switch routerShutdownState {
-            case let .awaitingOffline(_, resume), let .awaitingOnline(_, resume):
-                // Switching to another router ends the wait; carry the paused watchdog over to it.
-                resumeAfterShutdownWait = resume
-            case .none:
-                break
-            }
-            routerShutdownState = .none
-        }
+        let resumeAfterShutdownWait = releaseShutdownWait(switchingTo: profileID)
         let wasWatchdogRunning = isWatchdogRunning || watchdogPausedForUnboundWiFi || resumeAfterShutdownWait
         watchdogPausedForUnboundWiFi = false
         credentialState.noteProfileSelected()
@@ -978,6 +1009,7 @@ final class RouterViewModel {
         }
 
         if activateAndTest {
+            let resumeAfterShutdownWait = releaseShutdownWait(switchingTo: profile.id)
             credentialState.noteProfileSelected()
             settings.activeProfileID = profile.id
             snapshot = nil
@@ -989,7 +1021,7 @@ final class RouterViewModel {
             if lastError == nil {
                 showToast("已保存并成功连接「\(profile.name)」")
             }
-            if isCredentialReady && (isWatchdogRunning || credentialState.shouldResumeWatchdog(
+            if isCredentialReady && (isWatchdogRunning || resumeAfterShutdownWait || credentialState.shouldResumeWatchdog(
                 isCredentialReady: true,
                 isWatchdogRunning: false,
                 autoStart: settings.watchdogConfig.autoStart,
@@ -1142,12 +1174,8 @@ final class RouterViewModel {
                 self.consecutiveInitialPollFailures += 1
             }
             credentialState.noteRouterInteractionResult(error: routerError)
-            switch routerError {
-            case .transportError, .httpError:
-                noteRouterPollResult(reachable: false)
-            default:
-                noteRouterPollResult(reachable: true)
-            }
+            // Only a full successful status poll proves the router is back.
+            noteRouterPollResult(reachable: false)
             switch routerError {
             case .duplicateUser:
                 self.isSessionOccupied = true
@@ -1175,28 +1203,45 @@ final class RouterViewModel {
     /// Drives the post-shutdown wait: the router must first be seen offline, then answer again.
     private func noteRouterPollResult(reachable: Bool) {
         switch routerShutdownState {
-        case .none:
+        case .none, .sending:
             return
-        case let .awaitingOffline(profileID, resume):
+        case let .awaitingOffline(profileID, resume, since):
             if !reachable {
                 routerShutdownState = .awaitingOnline(profileID: profileID, resumeWatchdog: resume)
+            } else if Date().timeIntervalSince(since) > RouterShutdownState.offlineDeadline {
+                appendWatchdogLog(WatchdogLogEntry(
+                    level: .warning,
+                    message: "关机指令发出 \(Int(RouterShutdownState.offlineDeadline))s 后路由器仍在线，视为未关机"
+                ))
+                finishShutdownWait(resume: resume)
             }
         case let .awaitingOnline(profileID, resume):
             guard reachable, profileID == settings.activeProfileID else { return }
-            routerShutdownState = .none
             appendWatchdogLog(WatchdogLogEntry(level: .info, message: "路由器已重新上线"))
-            if resume || credentialState.shouldResumeWatchdog(
-                isCredentialReady: isCredentialReady,
-                isWatchdogRunning: isWatchdogRunning,
-                autoStart: settings.watchdogConfig.autoStart,
-                userStoppedWatchdog: userStoppedWatchdog
-            ) {
-                if !isWatchdogRunning && !userStoppedWatchdog {
-                    startWatchdog()
-                }
-            } else if !isWatchdogRunning {
-                watchdogPhase = .idle
-            }
+            finishShutdownWait(resume: resume)
+        }
+    }
+
+    /// The bound network of a router that was told to power off went away: count it as offline,
+    /// since polling stops with it and could never observe the failure.
+    private func noteShutdownRouterNetworkLost() {
+        if case let .awaitingOffline(profileID, resume, _) = routerShutdownState {
+            routerShutdownState = .awaitingOnline(profileID: profileID, resumeWatchdog: resume)
+        }
+    }
+
+    private func finishShutdownWait(resume: Bool) {
+        routerShutdownState = .none
+        let shouldStart = resume || credentialState.shouldResumeWatchdog(
+            isCredentialReady: isCredentialReady,
+            isWatchdogRunning: isWatchdogRunning,
+            autoStart: settings.watchdogConfig.autoStart,
+            userStoppedWatchdog: userStoppedWatchdog
+        )
+        if shouldStart && !isWatchdogRunning && !userStoppedWatchdog {
+            startWatchdog()
+        } else if !isWatchdogRunning {
+            watchdogPhase = .idle
         }
     }
 
@@ -1204,13 +1249,15 @@ final class RouterViewModel {
 
     func reconnectWAN() async {
         guard !isReconnectingWAN else { return }
-        if isShuttingDownRouter {
+        switch routerShutdownState {
+        case .sending:
             showToast("正在发送关机指令，请稍候")
             return
-        }
-        if case .awaitingOffline = routerShutdownState {
+        case .awaitingOffline:
             showToast("路由器正在关机")
             return
+        case .none, .awaitingOnline:
+            break
         }
         guard watchdogPhase != .reconnecting else {
             showToast("保活守护正在自动重连，请稍候")
@@ -1227,6 +1274,9 @@ final class RouterViewModel {
             }
             return
         }
+        // The client belongs to this profile and generation; a switch while we wait must not be acted on.
+        let reconnectProfileID = activeProfile.id
+        let reconnectGeneration = clientGeneration
 
         isReconnectingWAN = true
         defer { isReconnectingWAN = false }
@@ -1239,13 +1289,20 @@ final class RouterViewModel {
             await waitForIdleRefreshAndFetch(silent: true)
             beforeIP = WANIPSnapshot(snapshot: snapshot)
         }
-        let reconnectProfileID = activeProfile.id
+        guard clientGeneration == reconnectGeneration, settings.activeProfileID == reconnectProfileID else {
+            appendWatchdogLog(WatchdogLogEntry(level: .info, message: "手动重连已取消：配置在等待期间已切换"))
+            return
+        }
 
         do {
             let newState = try await client.reconnectInternet()
             isSessionOccupied = false
             appendWatchdogLog(WatchdogLogEntry(level: .info, message: "手动重连完成：\(newState.localizedLabel)"))
-            if isWatchdogRunning, settings.activeProfileID == reconnectProfileID {
+            guard clientGeneration == reconnectGeneration, settings.activeProfileID == reconnectProfileID else {
+                appendWatchdogLog(WatchdogLogEntry(level: .info, message: "手动重连完成时配置已切换，不再接管守护"))
+                return
+            }
+            if isWatchdogRunning {
                 // Restart in verification so an in-flight confirmation or verification cannot misread the
                 // manual fix as a blip, and the fresh link is still checked.
                 appendWatchdogLog(WatchdogLogEntry(level: .info, message: "手动重连接管，重新验证"))
@@ -1263,13 +1320,21 @@ final class RouterViewModel {
                 isSessionOccupied = true
             }
             lastError = routerError.localizedDescription
-            appendReconnectLog(.error, "手动重连失败：\(routerError.localizedDescription)")
-            appendWatchdogLog(WatchdogLogEntry(level: .warning, message: "手动重连失败：\(routerError.localizedDescription)"))
+            appendReconnectLog(.error, "手动重连失败：\(Self.logSafeDescription(routerError))")
+            appendWatchdogLog(WatchdogLogEntry(level: .warning, message: "手动重连失败：\(Self.logSafeDescription(routerError))"))
         } catch {
             lastError = error.localizedDescription
-            appendReconnectLog(.error, "手动重连失败：\(error.localizedDescription)")
-            appendWatchdogLog(WatchdogLogEntry(level: .warning, message: "手动重连失败：\(error.localizedDescription)"))
+            appendReconnectLog(.error, "手动重连失败：\(Self.logSafeDescription(error))")
+            appendWatchdogLog(WatchdogLogEntry(level: .warning, message: "手动重连失败：\(Self.logSafeDescription(error))"))
         }
+    }
+
+    /// Error text for the persisted logs: never the router's raw response body.
+    private static func logSafeDescription(_ error: Error) -> String {
+        if let routerError = error as? ZTERouterError {
+            return routerError.logSafeDescription
+        }
+        return error.localizedDescription
     }
 
     // MARK: - Router Power-Off
@@ -1303,6 +1368,8 @@ final class RouterViewModel {
         let wasWatchdogRunning = isWatchdogRunning
         isShuttingDownRouter = true
         defer { isShuttingDownRouter = false }
+        // Record the resume intent before awaiting, so a profile switch meanwhile can carry it over.
+        routerShutdownState = .sending(profileID: profileID, resumeWatchdog: wasWatchdogRunning)
         if wasWatchdogRunning {
             stopWatchdog(userInitiated: false)
         }
@@ -1311,8 +1378,8 @@ final class RouterViewModel {
         do {
             try await client.shutdownDevice()
             appendReconnectLog(.warning, "手动关机：已发送关机指令", profileName: profileName)
-            guard settings.activeProfileID == profileID else { return }
-            routerShutdownState = .awaitingOffline(profileID: profileID, resumeWatchdog: wasWatchdogRunning)
+            guard case let .sending(sendingID, resume) = routerShutdownState, sendingID == profileID else { return }
+            routerShutdownState = .awaitingOffline(profileID: profileID, resumeWatchdog: resume, since: Date())
             rebuildClient()
             snapshot = nil
             signalHistory.removeAll()
@@ -1320,14 +1387,15 @@ final class RouterViewModel {
             watchdogPhase = .paused(reason: "路由器已关机，待重新上线后恢复")
             showToast("已发送关机指令，路由器即将关机")
         } catch {
-            appendReconnectLog(.error, "手动关机失败：\(error.localizedDescription)", profileName: profileName)
-            guard settings.activeProfileID == profileID else { return }
+            appendReconnectLog(.error, "手动关机失败：\(Self.logSafeDescription(error))", profileName: profileName)
+            guard case let .sending(sendingID, resume) = routerShutdownState, sendingID == profileID else { return }
+            routerShutdownState = .none
             if let routerError = error as? ZTERouterError, routerError == .duplicateUser {
                 isSessionOccupied = true
             }
             lastError = "关机失败：\(error.localizedDescription)"
             isShuttingDownRouter = false
-            if wasWatchdogRunning && !isWatchdogRunning {
+            if resume && !isWatchdogRunning {
                 startWatchdog()
             }
         }
@@ -1507,6 +1575,7 @@ final class RouterViewModel {
     }
 
     private func suspendActivityForUnboundWiFi() {
+        noteShutdownRouterNetworkLost()
         stalledInitialPollRetryTask?.cancel()
         stalledInitialPollRetryTask = nil
         stopPolling()

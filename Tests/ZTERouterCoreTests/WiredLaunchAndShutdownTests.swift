@@ -262,6 +262,15 @@ struct WiredLaunchAndShutdownTests {
         let shutdownPosts = await transport.postedForms.filter { $0["goformId"] == "SHUTDOWN_DEVICE" }
         #expect(shutdownPosts.count == 2)
     }
+
+    @Test("Persisted error text never carries the router's raw response body")
+    func testLogSafeDescriptionDropsRawBody() {
+        let raw = ZTERouterError.invalidResponse("<html>session=fixture-token</html>")
+        #expect(!raw.logSafeDescription.contains("fixture-token"))
+        #expect(raw.logSafeDescription.contains("无法解析"))
+        let failed = ZTERouterError.commandFailed(goformId: "SHUTDOWN_DEVICE", result: "failure")
+        #expect(failed.logSafeDescription == failed.errorDescription)
+    }
 }
 
 /// Minimal router stand-in for the power-off command: login state, version/AD fields and goform results.
