@@ -65,9 +65,22 @@ extension WatchdogEvaluator {
         entries.append(WatchdogLogEntry(level: healthy ? .success : .warning, message: "==> \(verdictLabel)：\(verdict)"))
         return entries
     }
+
+    /// True when the round has failures and every one of them is "this Mac has no network", not a WAN outage.
+    public static func failuresAreAllLocalNetworkDown(_ outcomes: [EndpointProbeOutcome]) -> Bool {
+        let failures = outcomes.filter { !$0.reachable }
+        return !failures.isEmpty && failures.allSatisfy(\.isLocalNetworkDown)
+    }
 }
 
 public struct WatchdogRunner: Sendable {
+    /// Pause after a successful reconnect before the first verification probe.
+    public static let settleSec = 10
+    /// After start (or the local network coming back) failures are only logged, never confirmed, for this long.
+    public static let warmupSec = 15
+    /// Pauses after consecutive failed reconnect API calls; the last value repeats.
+    public static let apiFailureBackoffSec = [15, 30, 60]
+
     private let sleep: @Sendable (Duration) async throws -> Void
 
     public init(
@@ -97,14 +110,19 @@ public struct WatchdogRunner: Sendable {
         }
     }
 
-    /// Monitoring -> confirming (sustained failure window) -> reconnecting -> settling (grace) -> monitoring.
-    /// A reconnect needs `failureWindowSec` of uninterrupted failure, and every reconnect is followed by a
-    /// quiet period, so back-to-back redials are impossible by construction.
+    /// Monitoring -> confirming (sustained failure window) -> reconnecting -> verifying -> monitoring.
+    /// Any failing endpoint starts the confirmation window, and a reconnect needs `failureWindowSec` of
+    /// uninterrupted failure. After a reconnect the link is re-probed (first after `settleSec`, then every
+    /// `recheckIntervalSec`) until a healthy round; only after `postReconnectGraceSec` with at least two full
+    /// failing rounds does it redial again, and `maxConsecutiveReconnects` unverified reconnects end in a cooldown.
+    /// Rounds where every failure is "this Mac has no network" pause judging until the local network returns.
+    /// With `startInVerification` the run begins in verification, taking over right after a manual reconnect.
     public func run(
         config rawConfig: WatchdogConfig,
         prober: any EndpointProbing,
         router: any RouterReconnecting,
         canReconnect: (@Sendable () async -> String?)? = nil,
+        startInVerification: Bool = false,
         onEvent: @escaping @Sendable (WatchdogEvent) async -> Void
     ) async {
         let config = rawConfig.clamped()
@@ -122,164 +140,379 @@ public struct WatchdogRunner: Sendable {
                 ? "保活守护启动：\(summaryDesc)，持续异常 \(config.failureWindowSec)s 才重连（确认期每 \(config.recheckIntervalSec)s 复检），重连后保护 \(config.postReconnectGraceSec)s"
                 : "保活守护启动：\(summaryDesc)，自动重连未开启，连续 2 次探测不通仅通知"
         )))
-        await onEvent(.phaseChanged(.monitoring))
 
-        let minIntervalSec = endpoints.map(\.intervalSec).min() ?? 15
-        var consecutiveReconnects = 0
-        var notifiedThisOutage = false
-        var latestByID: [UUID: EndpointProbeOutcome] = [:]
-        var nextDueSec: [UUID: Int] = Dictionary(uniqueKeysWithValues: endpoints.map { ($0.id, 0) })
-        var timelineSec = 0
-
-        do {
-            while true {
-                try Task.checkCancellation()
-
-                // Monitoring: probe whichever endpoints are due on their own interval.
-                let dueEndpoints = endpoints.filter { (nextDueSec[$0.id] ?? 0) <= timelineSec }
-                guard !dueEndpoints.isEmpty else {
-                    try await sleepUntilNextDue(endpoints: endpoints, nextDueSec: nextDueSec, timelineSec: &timelineSec)
-                    continue
-                }
-                let batch = await probeAll(endpoints: dueEndpoints, prober: prober)
-                for outcome in batch { latestByID[outcome.id] = outcome }
-                for ep in dueEndpoints { nextDueSec[ep.id] = timelineSec + ep.intervalSec }
-
-                let latest = endpoints.compactMap { latestByID[$0.id] }
-                let healthy = WatchdogEvaluator.isHealthy(outcomes: latest, policy: config.triggerPolicy)
-                await logRound(snapshotOutcomes: latest, probedOutcomes: batch, policy: config.triggerPolicy, healthy: healthy, onEvent: onEvent)
-                if healthy {
-                    consecutiveReconnects = 0
-                    notifiedThisOutage = false
-                    await onEvent(.phaseChanged(.monitoring))
-                    continue
-                }
-
-                // Confirming: every round re-probes all endpoints; one healthy round cancels the reconnect.
-                await onEvent(.log(WatchdogLogEntry(
-                    level: .warning,
-                    message: "探测异常，进入确认期：每 \(config.recheckIntervalSec)s 复检，"
-                        + (config.autoReconnectEnabled ? "持续异常满 \(config.failureWindowSec)s 才重连" : "自动重连未开启，仅通知")
-                )))
-                var failingSec = 0
-                var recovered = false
-                while failingSec < config.failureWindowSec {
-                    await onEvent(.phaseChanged(.confirming(elapsedSec: failingSec, windowSec: config.failureWindowSec)))
-                    try await sleep(.seconds(config.recheckIntervalSec))
-                    timelineSec += config.recheckIntervalSec
-
-                    let recheck = await probeAll(endpoints: endpoints, prober: prober)
-                    for outcome in recheck { latestByID[outcome.id] = outcome }
-                    for ep in endpoints { nextDueSec[ep.id] = timelineSec + ep.intervalSec }
-
-                    recovered = WatchdogEvaluator.isHealthy(outcomes: recheck, policy: config.triggerPolicy)
-                    await logRound(snapshotOutcomes: recheck, probedOutcomes: recheck, policy: config.triggerPolicy, healthy: recovered, onEvent: onEvent)
-                    if recovered { break }
-                    if !notifiedThisOutage {
-                        notifiedThisOutage = true
-                        await onEvent(.probeFailureDetected(reason: "连续 2 次探测不通"))
-                    }
-                    // A round lasts its recheck pause plus its slowest probe (clamped to max endpoint timeout
-                    // so any cross-sleep socket stall can never inflate a single round across the whole window).
-                    let maxTimeoutSec = max(1, endpoints.map(\.timeoutSec).max() ?? 10)
-                    let probeSec = min(max(0, (recheck.map(\.elapsedMs).max() ?? 0) / 1000), maxTimeoutSec)
-                    failingSec += config.recheckIntervalSec + probeSec
-                }
-                if recovered {
-                    consecutiveReconnects = 0
-                    notifiedThisOutage = false
-                    await onEvent(.log(WatchdogLogEntry(level: .success, message: "确认期内恢复通畅，判定为瞬时抖动，不重连")))
-                    await onEvent(.phaseChanged(.monitoring))
-                    continue
-                }
-
-                guard config.autoReconnectEnabled else {
-                    await onEvent(.phaseChanged(.paused(reason: "外网持续异常，自动重连未开启")))
-                    await onEvent(.log(WatchdogLogEntry(level: .warning, message: "持续 \(failingSec)s 检测不可达；自动重连未开启，仅通知，继续监测")))
-                    try await pause(seconds: minIntervalSec, endpoints: endpoints, nextDueSec: &nextDueSec, timelineSec: &timelineSec)
-                    continue
-                }
-
-                // Reconnecting.
-                if let pauseReason = await canReconnect?() {
-                    await onEvent(.phaseChanged(.paused(reason: pauseReason)))
-                    await onEvent(.log(WatchdogLogEntry(level: .warning, message: "暂停重连：\(pauseReason)")))
-                    try await pause(seconds: minIntervalSec, endpoints: endpoints, nextDueSec: &nextDueSec, timelineSec: &timelineSec)
-                    continue
-                }
-
-                let triggerReason = "持续 \(failingSec)s 检测不可达"
-                await onEvent(.phaseChanged(.reconnecting))
-                await onEvent(.autoReconnectTriggered(reason: triggerReason))
-                await onEvent(.log(WatchdogLogEntry(level: .warning, message: "\(triggerReason)，正在触发路由器外网重连…")))
-
-                do {
-                    let newState = try await router.reconnectInternet()
-                    await onEvent(.autoReconnectFinished(state: newState))
-                    if !newState.isConnected {
-                        await onEvent(.log(WatchdogLogEntry(
-                            level: .warning,
-                            message: "重连指令已执行，但状态尚未确认在线（\(newState.localizedLabel)）"
-                        )))
-                    }
-                } catch let routerError as ZTERouterError {
-                    switch routerError {
-                    case .duplicateUser, .wrongPassword, .loginRateLimited, .missingPassword, .sessionExpired:
-                        // Retrying cannot help until the user fixes the session or credentials.
-                        let reason = routerError.localizedDescription
-                        await onEvent(.phaseChanged(.paused(reason: reason)))
-                        await onEvent(.autoReconnectFailed(reason: reason))
-                        await onEvent(.log(WatchdogLogEntry(level: .error, message: "无法执行重连：\(reason)")))
-                        try await pause(seconds: max(minIntervalSec, 20), endpoints: endpoints, nextDueSec: &nextDueSec, timelineSec: &timelineSec)
-                        continue
-                    default:
-                        await onEvent(.autoReconnectFailed(reason: routerError.localizedDescription))
-                        await onEvent(.log(WatchdogLogEntry(level: .error, message: "路由器重连异常：\(routerError.localizedDescription)")))
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    await onEvent(.autoReconnectFailed(reason: error.localizedDescription))
-                    await onEvent(.log(WatchdogLogEntry(level: .error, message: "重连异常：\(error.localizedDescription)")))
-                }
-
-                // Settling: stay silent while the new link (and anything riding on it) comes back up.
-                consecutiveReconnects += 1
-                if consecutiveReconnects >= config.maxConsecutiveReconnects {
-                    let cooldownSec = max(config.cooldownSec, config.postReconnectGraceSec)
-                    await onEvent(.phaseChanged(.coolingDown(seconds: cooldownSec)))
-                    await onEvent(.log(WatchdogLogEntry(
-                        level: .error,
-                        message: "已连续重连 \(consecutiveReconnects) 次且期间未见恢复，冷却 \(cooldownSec)s 后再继续监测"
-                    )))
-                    consecutiveReconnects = 0
-                    try await pause(seconds: cooldownSec, endpoints: endpoints, nextDueSec: &nextDueSec, timelineSec: &timelineSec)
-                } else {
-                    await onEvent(.phaseChanged(.settling(seconds: config.postReconnectGraceSec)))
-                    await onEvent(.log(WatchdogLogEntry(
-                        level: .info,
-                        message: "重连完成，进入 \(config.postReconnectGraceSec)s 保护期（期间不探测、不重连）"
-                    )))
-                    try await pause(seconds: config.postReconnectGraceSec, endpoints: endpoints, nextDueSec: &nextDueSec, timelineSec: &timelineSec)
-                }
-                latestByID.removeAll()
-                await onEvent(.phaseChanged(.monitoring))
-            }
-        } catch {
-            // Cancellation (or a failing injected sleep) ends the watchdog.
-        }
+        let session = WatchdogSession(
+            runner: self,
+            sleep: sleep,
+            config: config,
+            endpoints: endpoints,
+            prober: prober,
+            router: router,
+            canReconnect: canReconnect,
+            onEvent: onEvent
+        )
+        await session.run(startInVerification: startInVerification)
 
         await onEvent(.phaseChanged(.idle))
         await onEvent(.log(WatchdogLogEntry(level: .info, message: "保活守护已停止")))
     }
+}
+
+/// Mutable state of a single `WatchdogRunner.run`; created and used only by that task.
+private final class WatchdogSession {
+    private enum Step {
+        case monitor
+        case redial(reason: String)
+        case verify
+    }
+
+    private enum VerificationResult {
+        case recovered(elapsedSec: Int)
+        case stillFailing(elapsedSec: Int)
+        case localNetworkDown
+    }
+
+    private let runner: WatchdogRunner
+    private let sleep: @Sendable (Duration) async throws -> Void
+    private let config: WatchdogConfig
+    private let endpoints: [WatchdogEndpoint]
+    private let prober: any EndpointProbing
+    private let router: any RouterReconnecting
+    private let canReconnect: (@Sendable () async -> String?)?
+    private let onEvent: @Sendable (WatchdogEvent) async -> Void
+    private let minIntervalSec: Int
+    private let maxTimeoutSec: Int
+
+    private var consecutiveReconnects = 0
+    private var apiFailureStreak = 0
+    private var notifiedThisOutage = false
+    private var latestByID: [UUID: EndpointProbeOutcome] = [:]
+    private var nextDueSec: [UUID: Int]
+    /// Simulated clock: sleep seconds only (probe time is added to window/verification counters separately).
+    private var timelineSec = 0
+    private var warmupUntilSec = 0
+
+    init(
+        runner: WatchdogRunner,
+        sleep: @escaping @Sendable (Duration) async throws -> Void,
+        config: WatchdogConfig,
+        endpoints: [WatchdogEndpoint],
+        prober: any EndpointProbing,
+        router: any RouterReconnecting,
+        canReconnect: (@Sendable () async -> String?)?,
+        onEvent: @escaping @Sendable (WatchdogEvent) async -> Void
+    ) {
+        self.runner = runner
+        self.sleep = sleep
+        self.config = config
+        self.endpoints = endpoints
+        self.prober = prober
+        self.router = router
+        self.canReconnect = canReconnect
+        self.onEvent = onEvent
+        self.minIntervalSec = endpoints.map(\.intervalSec).min() ?? 15
+        self.maxTimeoutSec = max(1, endpoints.map(\.timeoutSec).max() ?? 10)
+        self.nextDueSec = Dictionary(uniqueKeysWithValues: endpoints.map { ($0.id, 0) })
+    }
+
+    func run(startInVerification: Bool) async {
+        var step: Step
+        if startInVerification {
+            await log(.info, "以重连后验证模式启动（手动重连接管）")
+            // The manual reconnect counts as the first attempt if verification fails.
+            consecutiveReconnects = 1
+            step = .verify
+        } else {
+            await onEvent(.phaseChanged(.monitoring))
+            await beginWarmup()
+            step = .monitor
+        }
+
+        do {
+            while true {
+                try Task.checkCancellation()
+                switch step {
+                case .monitor:
+                    step = try await monitorUntilRedial()
+                case let .redial(reason):
+                    step = try await redial(reason: reason)
+                case .verify:
+                    step = try await verifyReconnect()
+                }
+            }
+        } catch {
+            // Cancellation (or a failing injected sleep) ends the watchdog.
+        }
+    }
+
+    // MARK: - Monitoring and confirmation
+
+    /// Probes due endpoints on their own intervals; any failing endpoint (outside warm-up) starts confirmation.
+    private func monitorUntilRedial() async throws -> Step {
+        while true {
+            try Task.checkCancellation()
+            let dueEndpoints = endpoints.filter { (nextDueSec[$0.id] ?? 0) <= timelineSec }
+            guard !dueEndpoints.isEmpty else {
+                try await sleepUntilNextDue()
+                continue
+            }
+            let batch = await probe(dueEndpoints)
+            let snapshot = endpoints.compactMap { latestByID[$0.id] }
+            let healthy = WatchdogEvaluator.isHealthy(outcomes: snapshot, policy: config.triggerPolicy)
+            await logRound(snapshot: snapshot, probed: batch, healthy: healthy, verdictLabel: "本轮判定")
+
+            if batch.allSatisfy(\.reachable) {
+                consecutiveReconnects = 0
+                notifiedThisOutage = false
+                await onEvent(.phaseChanged(.monitoring))
+                continue
+            }
+            if WatchdogEvaluator.failuresAreAllLocalNetworkDown(batch) {
+                try await waitForLocalNetwork()
+                continue
+            }
+            if timelineSec < warmupUntilSec {
+                continue
+            }
+            if let next = try await confirmOutage() {
+                return next
+            }
+        }
+    }
+
+    /// Re-probes every endpoint each `recheckIntervalSec`; one healthy round cancels the reconnect.
+    /// Returns the next step, or nil to resume monitoring.
+    private func confirmOutage() async throws -> Step? {
+        await log(
+            .warning,
+            "探测异常，进入确认期：每 \(config.recheckIntervalSec)s 复检，"
+                + (config.autoReconnectEnabled ? "持续异常满 \(config.failureWindowSec)s 才重连" : "自动重连未开启，仅通知")
+        )
+        var failingSec = 0
+        while failingSec < config.failureWindowSec {
+            await onEvent(.phaseChanged(.confirming(elapsedSec: failingSec, windowSec: config.failureWindowSec)))
+            try await sleepSeconds(config.recheckIntervalSec)
+
+            let recheck = await probe(endpoints)
+            let recovered = WatchdogEvaluator.isHealthy(outcomes: recheck, policy: config.triggerPolicy)
+            await logRound(snapshot: recheck, probed: recheck, healthy: recovered, verdictLabel: "本轮判定")
+            if recovered {
+                consecutiveReconnects = 0
+                notifiedThisOutage = false
+                await log(.success, "确认期内恢复通畅，判定为瞬时抖动，不重连")
+                await onEvent(.phaseChanged(.monitoring))
+                return nil
+            }
+            if WatchdogEvaluator.failuresAreAllLocalNetworkDown(recheck) {
+                try await waitForLocalNetwork()
+                return nil
+            }
+            if !notifiedThisOutage {
+                notifiedThisOutage = true
+                await onEvent(.probeFailureDetected(reason: "连续 2 次探测不通"))
+            }
+            failingSec += config.recheckIntervalSec + probeSeconds(recheck)
+        }
+
+        guard config.autoReconnectEnabled else {
+            await onEvent(.phaseChanged(.paused(reason: "外网持续异常，自动重连未开启")))
+            await log(.warning, "持续 \(failingSec)s 检测不可达；自动重连未开启，仅通知，继续监测")
+            try await pauseAndRescheduleAll(seconds: minIntervalSec)
+            return nil
+        }
+        return .redial(reason: "持续 \(failingSec)s 检测不可达")
+    }
+
+    // MARK: - Reconnecting
+
+    private func redial(reason triggerReason: String) async throws -> Step {
+        if let pauseReason = await canReconnect?() {
+            await onEvent(.phaseChanged(.paused(reason: pauseReason)))
+            await log(.warning, "暂停重连：\(pauseReason)")
+            try await pauseAndRescheduleAll(seconds: minIntervalSec)
+            return .monitor
+        }
+
+        await onEvent(.phaseChanged(.reconnecting))
+        await onEvent(.autoReconnectTriggered(reason: triggerReason))
+        await log(.warning, "\(triggerReason)，正在触发路由器外网重连…")
+        try Task.checkCancellation()
+
+        do {
+            let newState = try await router.reconnectInternet()
+            await onEvent(.autoReconnectFinished(state: newState))
+            if !newState.isConnected {
+                await log(.warning, "重连指令已执行，但状态尚未确认在线（\(newState.localizedLabel)）")
+            }
+            consecutiveReconnects += 1
+            apiFailureStreak = 0
+            return .verify
+        } catch let routerError as ZTERouterError where Self.blocksRetry(routerError) {
+            // Retrying cannot help until the user fixes the session or credentials.
+            let reason = routerError.localizedDescription
+            await onEvent(.phaseChanged(.paused(reason: reason)))
+            await onEvent(.autoReconnectFailed(reason: reason))
+            await log(.error, "无法执行重连：\(reason)")
+            try await pauseAndRescheduleAll(seconds: max(minIntervalSec, 20))
+            return .monitor
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let reason = error.localizedDescription
+            await onEvent(.autoReconnectFailed(reason: reason))
+            await log(.error, (error is ZTERouterError ? "路由器重连异常：" : "重连异常：") + reason)
+            // The command may have reached the router before the reply was lost, so the attempt still counts.
+            consecutiveReconnects += 1
+            if consecutiveReconnects >= config.maxConsecutiveReconnects {
+                try await coolDown()
+                return .monitor
+            }
+            let backoffTable = WatchdogRunner.apiFailureBackoffSec
+            let backoffSec = backoffTable[min(apiFailureStreak, backoffTable.count - 1)]
+            apiFailureStreak += 1
+            await onEvent(.phaseChanged(.paused(reason: "路由器暂时无法访问，\(backoffSec)s 后重试")))
+            await log(.warning, "路由器暂时无法访问，\(backoffSec)s 后重新全量探测")
+            try await pauseAndRescheduleAll(seconds: backoffSec)
+            latestByID.removeAll()
+            await onEvent(.phaseChanged(.monitoring))
+            return .monitor
+        }
+    }
+
+    private static func blocksRetry(_ error: ZTERouterError) -> Bool {
+        switch error {
+        case .duplicateUser, .wrongPassword, .loginRateLimited, .missingPassword, .sessionExpired:
+            return true
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Post-reconnect verification
+
+    private func verifyReconnect() async throws -> Step {
+        switch try await runVerification() {
+        case let .recovered(elapsedSec):
+            consecutiveReconnects = 0
+            notifiedThisOutage = false
+            apiFailureStreak = 0
+            await onEvent(.reconnectVerified(recovered: true, elapsedSec: elapsedSec))
+            await log(.success, "重连后验证通过（用时 \(elapsedSec)s）")
+            await onEvent(.phaseChanged(.monitoring))
+            return .monitor
+        case .localNetworkDown:
+            // Abandon this verification: a Mac-side outage says nothing about the new WAN link.
+            try await waitForLocalNetwork()
+            return .monitor
+        case let .stillFailing(elapsedSec):
+            await onEvent(.reconnectVerified(recovered: false, elapsedSec: elapsedSec))
+            await log(.warning, "重连后 \(elapsedSec)s 仍不通")
+            if consecutiveReconnects >= config.maxConsecutiveReconnects {
+                try await coolDown()
+                return .monitor
+            }
+            return .redial(reason: "重连后 \(elapsedSec)s 仍不通")
+        }
+    }
+
+    /// Full re-probes from `settleSec` after the reconnect, then every `recheckIntervalSec`. Fails only once
+    /// the verification limit has passed and at least two full rounds were unhealthy; an in-flight round
+    /// always completes before the verdict.
+    private func runVerification() async throws -> VerificationResult {
+        let windowSec = config.postReconnectGraceSec
+        await log(
+            .info,
+            "重连完成，进入重连后验证：\(WatchdogRunner.settleSec)s 后全量探测，之后每 \(config.recheckIntervalSec)s 一轮，"
+                + "\(windowSec)s 内恢复即通过"
+        )
+        var elapsedSec = 0
+        var rounds = 0
+        var pauseSec = WatchdogRunner.settleSec
+        while true {
+            await onEvent(.phaseChanged(.verifying(elapsedSec: elapsedSec, windowSec: windowSec)))
+            try await sleepSeconds(pauseSec)
+            elapsedSec += pauseSec
+            pauseSec = config.recheckIntervalSec
+
+            let round = await probe(endpoints)
+            rounds += 1
+            elapsedSec += probeSeconds(round)
+            let healthy = WatchdogEvaluator.isHealthy(outcomes: round, policy: config.triggerPolicy)
+            await logRound(snapshot: round, probed: round, healthy: healthy, verdictLabel: "验证轮")
+            if healthy {
+                return .recovered(elapsedSec: elapsedSec)
+            }
+            if WatchdogEvaluator.failuresAreAllLocalNetworkDown(round) {
+                return .localNetworkDown
+            }
+            if elapsedSec >= windowSec && rounds >= 2 {
+                return .stillFailing(elapsedSec: elapsedSec)
+            }
+        }
+    }
+
+    private func coolDown() async throws {
+        let cooldownSec = max(config.cooldownSec, config.postReconnectGraceSec)
+        await onEvent(.phaseChanged(.coolingDown(seconds: cooldownSec)))
+        await log(.error, "已连续重连 \(consecutiveReconnects) 次且期间未见恢复，冷却 \(cooldownSec)s 后再继续监测")
+        consecutiveReconnects = 0
+        try await pauseAndRescheduleAll(seconds: cooldownSec)
+        latestByID.removeAll()
+        await onEvent(.phaseChanged(.monitoring))
+    }
+
+    // MARK: - Local network and warm-up
+
+    /// Holds all judging (no notification, no redial, no reconnect counting) until a full round
+    /// has no local-network-down failure, then warms up before monitoring resumes.
+    private func waitForLocalNetwork() async throws {
+        await log(.warning, "本机网络未连接，暂停判定")
+        await onEvent(.phaseChanged(.paused(reason: "本机网络未连接，等待恢复")))
+        while true {
+            try await sleepSeconds(config.recheckIntervalSec)
+            let round = await probe(endpoints)
+            let healthy = WatchdogEvaluator.isHealthy(outcomes: round, policy: config.triggerPolicy)
+            if round.contains(where: \.isLocalNetworkDown) {
+                // Keep the UI current without flooding the log while the Mac is offline.
+                await onEvent(.probeRoundCompleted(round, overallHealthy: healthy))
+                continue
+            }
+            await logRound(snapshot: round, probed: round, healthy: healthy, verdictLabel: "本轮判定")
+            break
+        }
+        await log(.info, "本机网络已恢复")
+        await onEvent(.phaseChanged(.monitoring))
+        await beginWarmup()
+    }
+
+    private func beginWarmup() async {
+        warmupUntilSec = timelineSec + WatchdogRunner.warmupSec
+        await log(.info, "暖机 \(WatchdogRunner.warmupSec)s：期间探测失败只记录，不进入确认期")
+    }
+
+    // MARK: - Helpers
+
+    /// Probes `targets`, records them in the snapshot and reschedules each on its own interval.
+    private func probe(_ targets: [WatchdogEndpoint]) async -> [EndpointProbeOutcome] {
+        let outcomes = await runner.probeAll(endpoints: targets, prober: prober)
+        for outcome in outcomes { latestByID[outcome.id] = outcome }
+        for ep in targets { nextDueSec[ep.id] = timelineSec + ep.intervalSec }
+        return outcomes
+    }
+
+    /// A round lasts its pause plus its slowest probe, clamped to the max endpoint timeout so any
+    /// cross-sleep socket stall can never inflate a single round across a whole window.
+    private func probeSeconds(_ outcomes: [EndpointProbeOutcome]) -> Int {
+        min(max(0, (outcomes.map(\.elapsedMs).max() ?? 0) / 1000), maxTimeoutSec)
+    }
+
+    private func sleepSeconds(_ seconds: Int) async throws {
+        try await sleep(.seconds(seconds))
+        timelineSec += seconds
+    }
 
     /// Sleeps, then makes every endpoint due so the next monitoring round is a full fresh probe.
-    private func pause(
-        seconds: Int,
-        endpoints: [WatchdogEndpoint],
-        nextDueSec: inout [UUID: Int],
-        timelineSec: inout Int
-    ) async throws {
+    private func pauseAndRescheduleAll(seconds: Int) async throws {
         if seconds > 0 {
             try await sleep(.seconds(seconds))
         }
@@ -287,11 +520,7 @@ public struct WatchdogRunner: Sendable {
         for ep in endpoints { nextDueSec[ep.id] = timelineSec }
     }
 
-    private func sleepUntilNextDue(
-        endpoints: [WatchdogEndpoint],
-        nextDueSec: [UUID: Int],
-        timelineSec: inout Int
-    ) async throws {
+    private func sleepUntilNextDue() async throws {
         let earliest = endpoints.compactMap { nextDueSec[$0.id] }.min() ?? (timelineSec + 5)
         let delta = max(1, earliest - timelineSec)
         try await sleep(.seconds(delta))
@@ -299,17 +528,20 @@ public struct WatchdogRunner: Sendable {
     }
 
     private func logRound(
-        snapshotOutcomes: [EndpointProbeOutcome],
-        probedOutcomes: [EndpointProbeOutcome],
-        policy: WatchdogTriggerPolicy,
+        snapshot: [EndpointProbeOutcome],
+        probed: [EndpointProbeOutcome],
         healthy: Bool,
-        onEvent: @escaping @Sendable (WatchdogEvent) async -> Void
+        verdictLabel: String
     ) async {
-        await onEvent(.probeRoundCompleted(snapshotOutcomes, overallHealthy: healthy))
+        await onEvent(.probeRoundCompleted(snapshot, overallHealthy: healthy))
         for entry in WatchdogEvaluator.roundLogEntries(
-            probed: probedOutcomes, snapshot: snapshotOutcomes, policy: policy, healthy: healthy, verdictLabel: "本轮判定"
+            probed: probed, snapshot: snapshot, policy: config.triggerPolicy, healthy: healthy, verdictLabel: verdictLabel
         ) {
             await onEvent(.log(entry))
         }
+    }
+
+    private func log(_ level: WatchdogLogLevel, _ message: String) async {
+        await onEvent(.log(WatchdogLogEntry(level: level, message: message)))
     }
 }

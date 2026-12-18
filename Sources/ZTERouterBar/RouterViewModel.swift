@@ -436,6 +436,8 @@ final class RouterViewModel {
             Task { [weak self] in
                 await self?.finalizeReconnectIPTracking(isAutomatic: true, state: state, beforeIP: beforeIP)
             }
+        case .reconnectVerified:
+            break
         case let .log(entry):
             appendWatchdogLog(entry)
         }

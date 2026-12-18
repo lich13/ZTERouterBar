@@ -421,7 +421,7 @@ struct WatchdogView: View {
         switch viewModel.watchdogPhase {
         case .idle: .secondary
         case .monitoring: .green
-        case .confirming, .settling: .orange
+        case .confirming, .verifying: .orange
         case .reconnecting: .blue
         case .coolingDown, .paused: .orange
         }
