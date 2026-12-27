@@ -72,7 +72,7 @@ final class SystemNotificationManager: NSObject, UserNotificationSending, UNUser
         let followUp = willAutoReconnect ? "持续异常将自动重连。" : "自动重连未开启，可手动重连。"
         deliver(
             identifierPrefix: "zte.probe.fail",
-            title: "ZTERouterBar · 外网探测不通",
+            title: "ZTERouterBar · 默认代理不通",
             body: "路由器「\(profileName)」\(reason)。\(followUp)"
         )
     }

@@ -17,7 +17,7 @@ fun computeVersionCode(rawVersion: String): Int {
 
 val appVersion: String = providers.gradleProperty("appVersion")
     .orElse(providers.environmentVariable("APP_VERSION"))
-    .orElse("1.3.5")
+    .orElse("1.3.6")
     .get()
     .removePrefix("v")
 

@@ -405,7 +405,7 @@ struct PopoverView: View {
                     .foregroundStyle(viewModel.isWatchdogRunning ? .green : .secondary)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("外网保活守护")
+                    Text("默认代理保活守护")
                         .font(.caption.weight(.semibold))
                     Text(viewModel.watchdogPhase.displayLabel)
                         .font(.caption2)

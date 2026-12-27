@@ -9,8 +9,8 @@ public enum WatchdogTriggerPolicy: String, CaseIterable, Codable, Sendable, Iden
 
     public var displayName: String {
         switch self {
-        case .weighted: "按端点权重占比判定 (推荐，可达权重须过半)"
-        case .allUnreachable: "全部启用端点均不可达才重连"
+        case .weighted: "按端点权重占比判定 (可达权重须过半)"
+        case .allUnreachable: "全部启用端点均不可达才重连 (推荐)"
         case .anyUnreachable: "任一启用端点不可达即触发重连"
         }
     }
@@ -27,7 +27,7 @@ public struct WatchdogEndpoint: Codable, Equatable, Identifiable, Sendable {
 
     public static let defaultWeight = 1
     public static let defaultIntervalSec = 33
-    public static let defaultTimeoutSec = 10
+    public static let defaultTimeoutSec = 3
 
     public static let weightRange = 1...10
     public static let intervalRange = 5...3600
@@ -116,7 +116,18 @@ public struct WatchdogEndpoint: Codable, Equatable, Identifiable, Sendable {
         ]
     ]
 
+    /// Both hosts are routed to Bettbox's 默认代理 group (Final and the Telegram rule set), so either one answering
+    /// proves that group works. Plain HTTP keeps a probe at one round trip and lets a failed dial surface as 502.
     public static var defaultPresets: [WatchdogEndpoint] {
+        [
+            WatchdogEndpoint(name: "默认代理 · Cloudflare", urlString: "http://cp.cloudflare.com/generate_204", intervalSec: 5),
+            WatchdogEndpoint(name: "默认代理 · Telegram", urlString: "http://api.telegram.org/", intervalSec: 30)
+        ]
+    }
+
+    /// The defaults shipped up to defaults version 8, used only by migrations. They mostly measured other
+    /// routes (a DIRECT host and another policy group), which hid outages of 默认代理.
+    static var v8Presets: [WatchdogEndpoint] {
         [
             WatchdogEndpoint(
                 isEnabled: true,
@@ -124,7 +135,7 @@ public struct WatchdogEndpoint: Codable, Equatable, Identifiable, Sendable {
                 urlString: "https://661313.xyz/test/generate_204",
                 weight: 1,
                 intervalSec: 15,
-                timeoutSec: WatchdogEndpoint.defaultTimeoutSec
+                timeoutSec: v8PresetTimeoutSec
             ),
             WatchdogEndpoint(
                 isEnabled: true,
@@ -132,7 +143,7 @@ public struct WatchdogEndpoint: Codable, Equatable, Identifiable, Sendable {
                 urlString: "https://www.youtube.com/generate_204",
                 weight: 1,
                 intervalSec: 33,
-                timeoutSec: WatchdogEndpoint.defaultTimeoutSec
+                timeoutSec: v8PresetTimeoutSec
             ),
             WatchdogEndpoint(
                 isEnabled: true,
@@ -140,21 +151,23 @@ public struct WatchdogEndpoint: Codable, Equatable, Identifiable, Sendable {
                 urlString: "https://cloudflare-dns.com/cdn-cgi/trace",
                 weight: 1,
                 intervalSec: 33,
-                timeoutSec: WatchdogEndpoint.defaultTimeoutSec
+                timeoutSec: v8PresetTimeoutSec
             ),
-            telegramPreset
+            v8TelegramPreset
         ]
     }
 
+    static let v8PresetTimeoutSec = 10
+
     /// Added in defaults version 6; appended to untouched older preset lists on upgrade.
-    public static var telegramPreset: WatchdogEndpoint {
+    static var v8TelegramPreset: WatchdogEndpoint {
         WatchdogEndpoint(
             isEnabled: true,
             name: "Telegram API",
             urlString: "https://api.telegram.org/",
             weight: 1,
             intervalSec: 33,
-            timeoutSec: WatchdogEndpoint.defaultTimeoutSec
+            timeoutSec: v8PresetTimeoutSec
         )
     }
 }
@@ -177,9 +190,9 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
     public var onlyWhenWiFiMatched: Bool
     public var endpoints: [WatchdogEndpoint]
 
-    public static let defaultFailureWindowSec = 15
-    public static let defaultRecheckIntervalSec = 5
-    public static let defaultPostReconnectGraceSec = 60
+    public static let defaultFailureWindowSec = 10
+    public static let defaultRecheckIntervalSec = 2
+    public static let defaultPostReconnectGraceSec = 20
     public static let defaultMaxConsecutiveReconnects = 3
     public static let defaultCooldownSec = 300
 
@@ -202,7 +215,7 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
         postReconnectGraceSec: Int = WatchdogConfig.defaultPostReconnectGraceSec,
         maxConsecutiveReconnects: Int = WatchdogConfig.defaultMaxConsecutiveReconnects,
         cooldownSec: Int = WatchdogConfig.defaultCooldownSec,
-        triggerPolicy: WatchdogTriggerPolicy = .weighted,
+        triggerPolicy: WatchdogTriggerPolicy = .allUnreachable,
         onlyWhenWiFiMatched: Bool = false,
         endpoints: [WatchdogEndpoint] = WatchdogEndpoint.defaultPresets
     ) {
@@ -264,11 +277,23 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
     /// `/test/generate_204`; versions below 5 predate the sustained-failure window and still carry
     /// the old hair-trigger defaults (661313 weight 3, 3s recheck, 60s cooldown); versions below 6
     /// predate the Telegram preset; versions below 7 predate the 15s window / 180s grace / 10s timeout defaults;
-    /// versions below 8 still carry the 180s blind grace, which became the 60s post-reconnect verification limit.
+    /// versions below 8 still carry the 180s blind grace, which became the post-reconnect verification limit;
+    /// versions below 9 judged the WAN as a whole, while the presets now measure Bettbox's 默认代理 only.
     public func migratingLegacyDefaults(fromVersion version: Int) -> WatchdogConfig {
         var copy = version < 7 ? migratingPreV7Defaults(fromVersion: version) : self
         if version < 8, copy.postReconnectGraceSec == Self.v7DefaultPostReconnectGraceSec {
             copy.postReconnectGraceSec = WatchdogConfig.defaultPostReconnectGraceSec
+        }
+        if version < 9 {
+            // Weights and timings of the old presets described other routes, so the list is replaced as a whole;
+            // a list the user edited stays as it is.
+            if copy.endpoints.map(\.urlString) == WatchdogEndpoint.v8Presets.map(\.urlString) {
+                copy.endpoints = WatchdogEndpoint.defaultPresets
+                if copy.triggerPolicy == .weighted { copy.triggerPolicy = .allUnreachable }
+            }
+            if copy.failureWindowSec == 15 { copy.failureWindowSec = Self.defaultFailureWindowSec }
+            if copy.recheckIntervalSec == 5 { copy.recheckIntervalSec = Self.defaultRecheckIntervalSec }
+            if copy.postReconnectGraceSec == 60 { copy.postReconnectGraceSec = Self.defaultPostReconnectGraceSec }
         }
         return copy.clamped()
     }
@@ -281,7 +306,7 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
         if version < 4 {
             let currentURLs = copy.endpoints.map(\.urlString)
             if WatchdogEndpoint.legacyPresetURLSets.contains(currentURLs) {
-                copy.endpoints = WatchdogEndpoint.defaultPresets
+                copy.endpoints = WatchdogEndpoint.v8Presets
             } else {
                 copy.endpoints.removeAll {
                     $0.urlString.contains("github.githubassets.com") || $0.urlString.contains("dropbox.com/robots.txt")
@@ -290,9 +315,9 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
                     copy.endpoints[legacyIdx].name = "661313 204"
                     copy.endpoints[legacyIdx].urlString = "https://661313.xyz/test/generate_204"
                     copy.endpoints[legacyIdx].intervalSec = 15
-                    copy.endpoints[legacyIdx].timeoutSec = WatchdogEndpoint.defaultTimeoutSec
+                    copy.endpoints[legacyIdx].timeoutSec = WatchdogEndpoint.v8PresetTimeoutSec
                 } else if !copy.endpoints.contains(where: { $0.urlString.contains("661313.xyz/test") }) {
-                    copy.endpoints.insert(WatchdogEndpoint.defaultPresets[0], at: 0)
+                    copy.endpoints.insert(WatchdogEndpoint.v8Presets[0], at: 0)
                 }
             }
         }
@@ -312,9 +337,9 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
             }
         }
         if version < 6 {
-            let presets = WatchdogEndpoint.defaultPresets
+            let presets = WatchdogEndpoint.v8Presets
             if copy.endpoints.map(\.urlString) == presets.dropLast().map(\.urlString) {
-                copy.endpoints.append(WatchdogEndpoint.telegramPreset)
+                copy.endpoints.append(WatchdogEndpoint.v8TelegramPreset)
             }
         }
         if copy.failureWindowSec == 30 || copy.failureWindowSec == 60 {
@@ -323,10 +348,10 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
         if copy.postReconnectGraceSec == 45 || copy.postReconnectGraceSec == 300 {
             copy.postReconnectGraceSec = Self.v7DefaultPostReconnectGraceSec
         }
-        let presetURLSet = Set(WatchdogEndpoint.defaultPresets.map(\.urlString))
+        let presetURLSet = Set(WatchdogEndpoint.v8Presets.map(\.urlString))
         for idx in copy.endpoints.indices where presetURLSet.contains(copy.endpoints[idx].urlString) {
             if copy.endpoints[idx].timeoutSec == 3 || copy.endpoints[idx].timeoutSec == 4 {
-                copy.endpoints[idx].timeoutSec = WatchdogEndpoint.defaultTimeoutSec
+                copy.endpoints[idx].timeoutSec = WatchdogEndpoint.v8PresetTimeoutSec
             }
         }
         return copy
@@ -344,6 +369,26 @@ extension Comparable {
     }
 }
 
+/// Why a probe failed on this Mac's side, before it could say anything about 默认代理 or the router's WAN link.
+public enum ProbeLocalIssue: Equatable, Sendable {
+    case networkDown
+    case proxyNotRunning
+
+    public var displayName: String {
+        switch self {
+        case .networkDown: "本机网络未连接"
+        case .proxyNotRunning: "Bettbox 未运行（127.0.0.1:\(URLEndpointProber.bettboxProxyPort) 无法连接）"
+        }
+    }
+
+    var recoveredText: String {
+        switch self {
+        case .networkDown: "本机网络已恢复"
+        case .proxyNotRunning: "Bettbox 已恢复"
+        }
+    }
+}
+
 public struct EndpointProbeOutcome: Equatable, Identifiable, Sendable {
     public let id: UUID
     public let name: String
@@ -354,9 +399,7 @@ public struct EndpointProbeOutcome: Equatable, Identifiable, Sendable {
     public let elapsedMs: Int
     public let errorMessage: String?
     public let checkedAt: Date
-    /// The probe failed because this Mac has no usable network at all (e.g. `URLError.notConnectedToInternet`),
-    /// which says nothing about the router's WAN link.
-    public let isLocalNetworkDown: Bool
+    public let localIssue: ProbeLocalIssue?
 
     public init(
         id: UUID,
@@ -368,7 +411,7 @@ public struct EndpointProbeOutcome: Equatable, Identifiable, Sendable {
         elapsedMs: Int = 0,
         errorMessage: String? = nil,
         checkedAt: Date = Date(),
-        isLocalNetworkDown: Bool = false
+        localIssue: ProbeLocalIssue? = nil
     ) {
         self.id = id
         self.name = name
@@ -379,7 +422,7 @@ public struct EndpointProbeOutcome: Equatable, Identifiable, Sendable {
         self.elapsedMs = elapsedMs
         self.errorMessage = errorMessage
         self.checkedAt = checkedAt
-        self.isLocalNetworkDown = isLocalNetworkDown
+        self.localIssue = localIssue
     }
 }
 

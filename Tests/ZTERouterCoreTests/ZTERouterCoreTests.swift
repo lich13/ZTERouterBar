@@ -297,29 +297,15 @@ struct ZTERouterCoreTests {
         let cfg = WatchdogConfig()
         #expect(cfg.autoStart == true)
         #expect(cfg.autoReconnectEnabled == false)
-        #expect(cfg.triggerPolicy == .weighted)
-        #expect(cfg.failureWindowSec == 15)
-        #expect(cfg.recheckIntervalSec == 5)
-        #expect(cfg.postReconnectGraceSec == 60)
+        #expect(cfg.triggerPolicy == .allUnreachable)
+        #expect(cfg.failureWindowSec == 10)
+        #expect(cfg.recheckIntervalSec == 2)
+        #expect(cfg.postReconnectGraceSec == 20)
         #expect(cfg.maxConsecutiveReconnects == 3)
         #expect(cfg.cooldownSec == 300)
-        #expect(cfg.endpoints.count == 4)
-        #expect(cfg.endpoints[3].urlString == "https://api.telegram.org/")
-        #expect(cfg.endpoints[3].weight == 1)
-        #expect(cfg.endpoints[3].intervalSec == 33)
-        #expect(cfg.endpoints[3].timeoutSec == 10)
-        #expect(cfg.endpoints[0].urlString == "https://661313.xyz/test/generate_204")
-        #expect(cfg.endpoints[0].weight == 1)
-        #expect(cfg.endpoints[0].intervalSec == 15)
-        #expect(cfg.endpoints[0].timeoutSec == 10)
-        #expect(cfg.endpoints[1].weight == 1)
-        #expect(cfg.endpoints[1].intervalSec == 33)
-        #expect(cfg.endpoints[1].timeoutSec == 10)
-        #expect(cfg.endpoints[2].weight == 1)
-        #expect(cfg.endpoints[2].intervalSec == 33)
-        #expect(cfg.endpoints[2].timeoutSec == 10)
-        #expect(cfg.endpoints.allSatisfy { $0.isValidHTTPURL && $0.urlString.hasPrefix("https://") })
-        #expect(!cfg.endpoints.contains(where: { $0.urlString.contains("success.txt") || $0.urlString.contains("github") || $0.urlString.contains("dropbox") }))
+        #expect(cfg.endpoints.map(\.urlString) == ["http://cp.cloudflare.com/generate_204", "http://api.telegram.org/"])
+        #expect(cfg.endpoints.map(\.intervalSec) == [5, 30])
+        #expect(cfg.endpoints.allSatisfy { $0.isValidHTTPURL && $0.weight == 1 && $0.timeoutSec == 3 })
 
         // Backwards-compatible decoding of v1.0.4 JSON with global checkTimeoutMs / pollIntervalSec & proxy keys
         let v104JSON = Data("""
@@ -349,10 +335,10 @@ struct ZTERouterCoreTests {
         #expect(migrated104.endpoints[1].intervalSec == 25)
         #expect(migrated104.endpoints[1].timeoutSec == 5)
         #expect(migrated104.endpoints[0].weight == 1)
-        #expect(migrated104.recheckIntervalSec == 5)
+        #expect(migrated104.recheckIntervalSec == 2)
         #expect(migrated104.cooldownSec == 300)
-        #expect(migrated104.failureWindowSec == 15)
-        #expect(migrated104.postReconnectGraceSec == 60)
+        #expect(migrated104.failureWindowSec == 10)
+        #expect(migrated104.postReconnectGraceSec == 20)
         #expect(migrated104.autoReconnectEnabled == false)
 
         // v1.0.5 (defaults version 4) config with user-tuned timeouts: only the hair-trigger defaults change.
@@ -376,10 +362,10 @@ struct ZTERouterCoreTests {
         #expect(migrated105.endpoints.map(\.weight) == [1, 1, 3])
         #expect(migrated105.endpoints.map(\.timeoutSec) == [10, 10, 10])
         #expect(migrated105.endpoints.map(\.intervalSec) == [15, 33, 20])
-        #expect(migrated105.recheckIntervalSec == 5)
+        #expect(migrated105.recheckIntervalSec == 2)
         #expect(migrated105.cooldownSec == 300)
-        #expect(migrated105.failureWindowSec == 15)
-        #expect(migrated105.postReconnectGraceSec == 60)
+        #expect(migrated105.failureWindowSec == 10)
+        #expect(migrated105.postReconnectGraceSec == 20)
         #expect(migrated105.endpoints.count == 3)
         // Already-migrated configs keep whatever the user chose afterwards.
         var tuned = migrated105
@@ -393,12 +379,13 @@ struct ZTERouterCoreTests {
         let v110 = WatchdogConfig(
             failureWindowSec: 30,
             postReconnectGraceSec: 45,
-            endpoints: Array(WatchdogEndpoint.defaultPresets.dropLast())
+            triggerPolicy: .weighted,
+            endpoints: Array(WatchdogEndpoint.v8Presets.dropLast())
         ).migratingLegacyDefaults(fromVersion: 5)
-        #expect(v110.failureWindowSec == 15)
-        #expect(v110.postReconnectGraceSec == 60)
+        #expect(v110.failureWindowSec == 10)
+        #expect(v110.postReconnectGraceSec == 20)
+        #expect(v110.triggerPolicy == .allUnreachable)
         #expect(v110.endpoints.map(\.urlString) == WatchdogEndpoint.defaultPresets.map(\.urlString))
-        #expect(v110.endpoints.allSatisfy { $0.timeoutSec == 10 })
         let v110Tuned = WatchdogConfig(
             failureWindowSec: 40,
             postReconnectGraceSec: 90,
@@ -406,7 +393,7 @@ struct ZTERouterCoreTests {
         )
         #expect(v110Tuned.migratingLegacyDefaults(fromVersion: 5) == v110Tuned)
 
-        // defaults version 6 -> 8: untouched 60s/300s and 3s/4s preset timeouts migrate to 15s/60s/10s (300 -> v7's 180 -> v8's 60)
+        // defaults version 6: untouched 60s/300s move to the current defaults and 3s/4s preset timeouts to 10s
         // while preserving custom weights and without re-adding Telegram if removed on v6.
         let v6Config = WatchdogConfig(
             failureWindowSec: 60,
@@ -417,8 +404,8 @@ struct ZTERouterCoreTests {
                 WatchdogEndpoint(name: "Cloudflare DoH", urlString: "https://cloudflare-dns.com/cdn-cgi/trace", weight: 1, intervalSec: 33, timeoutSec: 4)
             ]
         ).migratingLegacyDefaults(fromVersion: 6)
-        #expect(v6Config.failureWindowSec == 15)
-        #expect(v6Config.postReconnectGraceSec == 60)
+        #expect(v6Config.failureWindowSec == 10)
+        #expect(v6Config.postReconnectGraceSec == 20)
         #expect(v6Config.endpoints.count == 3)
         #expect(v6Config.endpoints.map(\.weight) == [2, 1, 1])
         #expect(v6Config.endpoints.map(\.timeoutSec) == [10, 10, 10])
@@ -429,7 +416,7 @@ struct ZTERouterCoreTests {
                 triggerPolicy: .allUnreachable,
                 endpoints: oldURLs.map { WatchdogEndpoint(name: "Legacy", urlString: $0) }
             ).migratingLegacyDefaults(fromVersion: 0)
-            #expect(legacy.triggerPolicy == .weighted)
+            #expect(legacy.triggerPolicy == .allUnreachable)
             #expect(legacy.endpoints.map(\.urlString) == WatchdogEndpoint.defaultPresets.map(\.urlString))
         }
 
@@ -490,7 +477,7 @@ struct ZTERouterCoreTests {
         // Round 0 passes warm-up; round 1 fails, first recheck fails too (the old 2-fail trigger), second recheck recovers.
         let prober = ScriptedProber(roundResults: [true, false, false, true])
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig()
+        var cfg = Self.scenarioConfig(autoReconnect: false)
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid")]
 
         let collector = PhaseCollector()
@@ -516,7 +503,7 @@ struct ZTERouterCoreTests {
         // 1 failing round + failing rechecks fill the window, then the outage simply continues.
         let prober = ScriptedProber(roundResults: Array(repeating: false, count: 40))
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig()
+        var cfg = Self.scenarioConfig(autoReconnect: false)
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid")]
 
         let collector = PhaseCollector()
@@ -533,17 +520,17 @@ struct ZTERouterCoreTests {
         #expect(await collector.autoTriggerCount == 0)
         #expect(await collector.probeFailureCount == 1)
         let phases = await collector.phases
-        #expect(phases.contains(.paused(reason: "外网持续异常，自动重连未开启")))
+        #expect(phases.contains(.paused(reason: "默认代理持续不通，自动重连未开启")))
         #expect(!phases.contains(.reconnecting))
     }
 
     @Test("Watchdog reconnects once after a full failure window, then verifies the link instead of a blind grace period")
     func testWatchdogSustainedFailureReconnectsOnceThenVerifies() async {
         // Round 0 ok (warm-up), 1 failing round + 3 failing rechecks (3 x 5s = 15s default window) -> reconnect
-        // -> first verification round 10s later is healthy.
+        // -> first verification round 3s later is healthy.
         let prober = ScriptedProber(roundResults: [true] + Array(repeating: false, count: 4))
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true)
+        var cfg = Self.scenarioConfig()
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid")]
 
         let collector = PhaseCollector()
@@ -566,8 +553,8 @@ struct ZTERouterCoreTests {
         #expect(await collector.probeFailureCount == 1)
         #expect(await collector.autoFinishCount == 1)
         #expect(await collector.verifiedRecovered == [true])
-        #expect(await collector.verifiedElapsed == [10])
-        #expect(await collector.logMessages.contains("重连后验证通过（用时 10s）"))
+        #expect(await collector.verifiedElapsed == [3])
+        #expect(await collector.logMessages.contains("重连后验证通过（用时 3s）"))
 
         let phases = await collector.phases
         let beforeReconnect = phases.prefix { $0 != .reconnecting }
@@ -579,7 +566,7 @@ struct ZTERouterCoreTests {
             #expect(phases[(lastVerifying + 1)...].first == .monitoring)
         }
 
-        // Verification probes after a 10s settle; nothing sleeps through a 60s/180s blind window any more.
+        // Verification probes after a 3s settle; nothing sleeps through a 60s/180s blind window any more.
         let recorded = await sleeps.durations
         #expect(!recorded.contains { $0 >= .seconds(60) })
         let settleIndex = recorded.firstIndex(of: .seconds(WatchdogRunner.settleSec))
@@ -588,12 +575,12 @@ struct ZTERouterCoreTests {
 
     @Test("Verification that keeps failing redials directly, and the cooldown only follows the last failed verification")
     func testWatchdogFailedVerificationRedialsThenCoolsDown() async {
-        // window 10s / recheck 5s = 2 rechecks; verification limit 20s = rounds at 10s, 15s, 20s.
-        // Round 0 ok, rounds 1-3 confirm -> reconnect #1 -> rounds 4-6 verify (fail) -> reconnect #2 directly
-        // -> rounds 7-9 verify (fail) -> cooldown -> round 10 healthy.
-        let prober = ScriptedProber(roundResults: [true] + Array(repeating: false, count: 9))
+        // window 10s / recheck 5s = 2 rechecks; verification limit 20s = rounds at 3s, 8s, 13s, 18s, 23s.
+        // Round 0 ok, rounds 1-3 confirm -> reconnect #1 -> rounds 4-8 verify (fail) -> reconnect #2 directly
+        // -> rounds 9-13 verify (fail) -> cooldown -> round 14 healthy.
+        let prober = ScriptedProber(roundResults: [true] + Array(repeating: false, count: 13))
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true, failureWindowSec: 10, postReconnectGraceSec: 20, maxConsecutiveReconnects: 2, cooldownSec: 60)
+        var cfg = Self.scenarioConfig(window: 10, verifyLimit: 20, maxReconnects: 2, cooldown: 60)
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid")]
 
         let collector = PhaseCollector()
@@ -602,15 +589,15 @@ struct ZTERouterCoreTests {
                 await collector.record(event)
             }
         }
-        await Self.waitUntil { await prober.completedRounds >= 12 }
+        await Self.waitUntil { await prober.completedRounds >= 16 }
         task.cancel()
         await task.value
 
         #expect(await router.reconnectCount == 2)
         #expect(await collector.autoTriggerCount == 2)
-        #expect(await collector.triggerReasons == ["持续 10s 检测不可达", "重连后 20s 仍不通"])
+        #expect(await collector.triggerReasons == ["默认代理持续 10s 不通", "重连后 23s 仍不通"])
         #expect(await collector.verifiedRecovered == [false, false])
-        #expect(await collector.verifiedElapsed == [20, 20])
+        #expect(await collector.verifiedElapsed == [23, 23])
 
         let phases = await collector.phases
         let reconnectIndices = phases.indices.filter { phases[$0] == .reconnecting }
@@ -620,7 +607,7 @@ struct ZTERouterCoreTests {
         if reconnectIndices.count == 2, let cooldownIndex {
             let between = phases[reconnectIndices[0]..<reconnectIndices[1]]
             #expect(between.contains(.verifying(elapsedSec: 0, windowSec: 20)))
-            #expect(between.contains(.verifying(elapsedSec: 15, windowSec: 20)))
+            #expect(between.contains(.verifying(elapsedSec: 18, windowSec: 20)))
             #expect(between.filter(Self.isConfirming).isEmpty)
             #expect(cooldownIndex > reconnectIndices[1])
             #expect(phases[reconnectIndices[1]..<cooldownIndex].contains(where: Self.isVerifying))
@@ -633,7 +620,7 @@ struct ZTERouterCoreTests {
         // Round 0 ok, rounds 1-3 confirm (10s window) -> reconnect -> round 4 verification healthy.
         let prober = ScriptedProber(roundResults: [true, false, false, false])
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true, failureWindowSec: 10, maxConsecutiveReconnects: 1, cooldownSec: 60)
+        var cfg = Self.scenarioConfig(window: 10, maxReconnects: 1, cooldown: 60)
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid")]
 
         let collector = PhaseCollector()
@@ -655,13 +642,13 @@ struct ZTERouterCoreTests {
 
     @Test("Recovery on the second verification round counts even when the first round already used up the limit")
     func testWatchdogVerificationNeedsTwoRoundsBeforeRedial() async {
-        // Every probe takes 10s (= endpoint timeout). Round 0 ok, round 1 fails, one recheck covers the 10s window
-        // (5 + 10) -> reconnect. Verification round 1 ends at 10 + 10 = 20s = limit but is only the first round,
-        // so round 2 (35s) still runs and recovers: no second reconnect.
-        let prober = ScriptedProber(roundResults: [true, false, false, false, true], elapsedMs: 10_000)
+        // Every probe takes 20s (= endpoint timeout). Round 0 ok, round 1 fails, one recheck covers the 10s window
+        // (5 + 20) -> reconnect. Verification round 1 ends at 3 + 20 = 23s, past the limit, but is only the first round,
+        // so round 2 (48s) still runs and recovers: no second reconnect.
+        let prober = ScriptedProber(roundResults: [true, false, false, false, true], elapsedMs: 20_000)
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true, failureWindowSec: 10, postReconnectGraceSec: 20)
-        cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid", timeoutSec: 10)]
+        var cfg = Self.scenarioConfig(window: 10, verifyLimit: 20)
+        cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid", timeoutSec: 20)]
 
         let collector = PhaseCollector()
         let task = Task {
@@ -675,9 +662,9 @@ struct ZTERouterCoreTests {
 
         #expect(await router.reconnectCount == 1)
         #expect(await collector.verifiedRecovered == [true])
-        #expect(await collector.verifiedElapsed == [35])
+        #expect(await collector.verifiedElapsed == [48])
         let phases = await collector.phases
-        #expect(phases.contains(.verifying(elapsedSec: 20, windowSec: 20)))
+        #expect(phases.contains(.verifying(elapsedSec: 23, windowSec: 20)))
         #expect(phases.filter { $0 == .reconnecting }.count == 1)
     }
 
@@ -690,7 +677,7 @@ struct ZTERouterCoreTests {
         let slowB = WatchdogEndpoint(name: "B", urlString: "https://b.invalid", intervalSec: 33)
         let prober = PerEndpointScriptedProber(scripts: [fast.id: [true, false, false]])
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true, triggerPolicy: .weighted)
+        var cfg = Self.scenarioConfig(policy: .weighted)
         cfg.endpoints = [fast, slowA, slowB]
 
         let collector = PhaseCollector()
@@ -718,7 +705,7 @@ struct ZTERouterCoreTests {
         // (t=45) starts confirmation, round 10 recovers.
         let prober = ScriptedProber(roundResults: Array(repeating: false, count: 10), localDownRounds: Set(0..<6))
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true)
+        var cfg = Self.scenarioConfig()
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid", intervalSec: 5)]
 
         let collector = PhaseCollector()
@@ -774,7 +761,7 @@ struct ZTERouterCoreTests {
         // #1 -> backoff 15s, #2 -> backoff 30s, #3 reaches the limit (3) -> cooldown; never verifies.
         let prober = ScriptedProber(roundResults: [true] + Array(repeating: false, count: 12))
         let router = MockReconnectRouter(errors: Array(repeating: .transportError("simulated timeout"), count: 3))
-        var cfg = WatchdogConfig(autoReconnectEnabled: true)
+        var cfg = Self.scenarioConfig()
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid")]
 
         let collector = PhaseCollector()
@@ -819,7 +806,7 @@ struct ZTERouterCoreTests {
         // 5s endpoint: rounds at t=0, 5, 10 fail inside warm-up; round 3 (t=15) fails -> confirmation; round 4 recovers.
         let prober = ScriptedProber(roundResults: [false, false, false, false, true])
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true)
+        var cfg = Self.scenarioConfig()
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid", intervalSec: 5)]
 
         let collector = PhaseCollector()
@@ -846,7 +833,7 @@ struct ZTERouterCoreTests {
 
         let prober = ScriptedProber(roundResults: [true])
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true)
+        var cfg = Self.scenarioConfig()
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid")]
 
         let collector = PhaseCollector()
@@ -871,7 +858,7 @@ struct ZTERouterCoreTests {
         #expect(await collector.logMessages.contains("以重连后验证模式启动（手动重连接管）"))
 
         // With a limit of 1, a failed verification of the manual reconnect goes straight to cooldown.
-        let failingProber = ScriptedProber(roundResults: Array(repeating: false, count: 3))
+        let failingProber = ScriptedProber(roundResults: Array(repeating: false, count: 5))
         let failingRouter = MockReconnectRouter()
         var oneShot = cfg
         oneShot.postReconnectGraceSec = 20
@@ -885,7 +872,7 @@ struct ZTERouterCoreTests {
                 await failingCollector.record(event)
             }
         }
-        await Self.waitUntil { await failingProber.completedRounds >= 4 }
+        await Self.waitUntil { await failingProber.completedRounds >= 6 }
         failingTask.cancel()
         await failingTask.value
 
@@ -917,16 +904,16 @@ struct ZTERouterCoreTests {
         #expect(!(await manualOnlyCollector.phases.contains(.reconnecting)))
     }
 
-    @Test("Defaults v8 migration: only the untouched 180s grace becomes the 60s verification limit")
+    @Test("Defaults v8 migration: only the untouched 180s grace becomes the verification limit default")
     func testWatchdogV8Migration() {
-        #expect(WatchdogConfig.defaultPostReconnectGraceSec == 60)
+        #expect(WatchdogConfig.defaultPostReconnectGraceSec == 20)
         #expect(WatchdogConfig.postReconnectGraceRange == 20...600)
 
-        // v7 -> v8: the untouched 180s default moves to 60s.
-        #expect(WatchdogConfig(postReconnectGraceSec: 180).migratingLegacyDefaults(fromVersion: 7).postReconnectGraceSec == 60)
+        // v7: the untouched 180s default moves to the current default.
+        #expect(WatchdogConfig(postReconnectGraceSec: 180).migratingLegacyDefaults(fromVersion: 7).postReconnectGraceSec == 20)
 
         // v7 values the user chose stay exactly as they are (the pre-v7 45/300, 30/60, 3/4 rules no longer run).
-        let tunedPresets = WatchdogEndpoint.defaultPresets.enumerated().map { idx, preset in
+        let tunedPresets = WatchdogEndpoint.v8Presets.dropLast().enumerated().map { idx, preset in
             var copy = preset
             copy.timeoutSec = idx.isMultiple(of: 2) ? 3 : 4
             return copy
@@ -939,16 +926,91 @@ struct ZTERouterCoreTests {
         // v6 legacy defaults still end on the current defaults; a custom value survives.
         let v6Defaults = WatchdogConfig(failureWindowSec: 60, postReconnectGraceSec: 300, endpoints: tunedPresets)
             .migratingLegacyDefaults(fromVersion: 6)
-        #expect(v6Defaults.failureWindowSec == 15)
-        #expect(v6Defaults.postReconnectGraceSec == 60)
+        #expect(v6Defaults.failureWindowSec == 10)
+        #expect(v6Defaults.postReconnectGraceSec == 20)
         #expect(v6Defaults.endpoints.allSatisfy { $0.timeoutSec == 10 })
-        #expect(WatchdogConfig(postReconnectGraceSec: 45).migratingLegacyDefaults(fromVersion: 6).postReconnectGraceSec == 60)
+        #expect(WatchdogConfig(postReconnectGraceSec: 45).migratingLegacyDefaults(fromVersion: 6).postReconnectGraceSec == 20)
         #expect(WatchdogConfig(postReconnectGraceSec: 90).migratingLegacyDefaults(fromVersion: 6).postReconnectGraceSec == 90)
 
-        // v8 is current: only clamped into the new range.
+        // A 180s limit chosen on v8 survives; out-of-range values are clamped.
         let v8 = WatchdogConfig(postReconnectGraceSec: 180)
         #expect(v8.migratingLegacyDefaults(fromVersion: 8) == v8)
         #expect(WatchdogConfig(postReconnectGraceSec: 5).migratingLegacyDefaults(fromVersion: 8).postReconnectGraceSec == 20)
+    }
+
+    @Test("Defaults v9 migration: the old preset list becomes the 默认代理 probes, edited lists and tuned values stay")
+    func testWatchdogV9Migration() {
+        var reweighted = WatchdogEndpoint.v8Presets
+        reweighted[0].weight = 2
+        let untouched = WatchdogConfig(
+            autoReconnectEnabled: true, failureWindowSec: 15, recheckIntervalSec: 5, postReconnectGraceSec: 60,
+            triggerPolicy: .weighted, endpoints: reweighted
+        ).migratingLegacyDefaults(fromVersion: 8)
+        #expect(untouched.endpoints.map(\.urlString) == WatchdogEndpoint.defaultPresets.map(\.urlString))
+        #expect(untouched.triggerPolicy == .allUnreachable)
+        #expect(untouched.autoReconnectEnabled)
+        #expect(untouched.failureWindowSec == 10)
+        #expect(untouched.recheckIntervalSec == 2)
+        #expect(untouched.postReconnectGraceSec == 20)
+
+        let edited = WatchdogConfig(
+            failureWindowSec: 40, recheckIntervalSec: 7, postReconnectGraceSec: 90, triggerPolicy: .weighted,
+            endpoints: [WatchdogEndpoint(name: "Custom", urlString: "https://custom.invalid/ping")]
+        )
+        #expect(edited.migratingLegacyDefaults(fromVersion: 8) == edited)
+        let current = WatchdogConfig(failureWindowSec: 15, recheckIntervalSec: 5, postReconnectGraceSec: 60)
+        #expect(current.migratingLegacyDefaults(fromVersion: 9) == current)
+    }
+
+    @Test("Shipped defaults: a dead 默认代理 redials 10s after the first failure and again about 20s after a redial that did not help")
+    func testWatchdogDefaultTimingWithTimeouts() async {
+        // Every failing probe times out at 3s. Rounds 1-3 confirm (2 x (2 + 3) = 10s) -> reconnect #1
+        // -> rounds 4-7 verify (3+3, then +5 each: 6, 11, 16, 21s) -> reconnect #2 -> round 8 recovers.
+        let prober = ScriptedProber(roundResults: [true] + Array(repeating: false, count: 7), elapsedMs: 3_000)
+        let router = MockReconnectRouter()
+        var cfg = WatchdogConfig(autoReconnectEnabled: true)
+        cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "http://example.invalid")]
+
+        let collector = PhaseCollector()
+        let task = Task {
+            await WatchdogRunner(sleep: Self.fastSleep).run(config: cfg, prober: prober, router: router) { event in
+                await collector.record(event)
+            }
+        }
+        await Self.waitUntil { await prober.completedRounds >= 10 }
+        task.cancel()
+        await task.value
+
+        #expect(await router.reconnectCount == 2)
+        #expect(await collector.triggerReasons == ["默认代理持续 10s 不通", "重连后 21s 仍不通"])
+        #expect(await collector.verifiedRecovered == [false, true])
+    }
+
+    @Test("Bettbox not running pauses judging without redialing; healthy rounds are logged once a minute")
+    func testWatchdogBettboxNotRunningAndHealthyLogThrottle() async {
+        let prober = ScriptedProber(roundResults: Array(repeating: true, count: 40), localDownRounds: Set(1..<5), localIssue: .proxyNotRunning)
+        let router = MockReconnectRouter()
+        var cfg = WatchdogConfig(autoReconnectEnabled: true)
+        cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "http://example.invalid", intervalSec: 5)]
+
+        let collector = PhaseCollector()
+        let task = Task {
+            await WatchdogRunner(sleep: Self.fastSleep).run(config: cfg, prober: prober, router: router) { event in
+                await collector.record(event)
+            }
+        }
+        await Self.waitUntil { await prober.completedRounds >= 24 }
+        task.cancel()
+        await task.value
+
+        #expect(await router.reconnectCount == 0)
+        #expect(await collector.probeFailureCount == 0)
+        let logs = await collector.logMessages
+        #expect(logs.filter { $0 == "Bettbox 未运行（127.0.0.1:7890 无法连接），暂停判定" }.count == 1)
+        #expect(logs.contains("Bettbox 已恢复"))
+        // 24+ rounds: round 0, the failing round 1, the recovery round 5, then one healthy round per 60s (12 x 5s).
+        let verdicts = logs.filter { $0.hasPrefix("==> 本轮判定") }.count
+        #expect(verdicts >= 5 && verdicts <= 7)
     }
 
     @Test("Slow failing probes count toward the failure window")
@@ -956,7 +1018,7 @@ struct ZTERouterCoreTests {
         // Each failing recheck takes 10s on top of the 5s pause: 4 rechecks cover the 60s window.
         let prober = ScriptedProber(roundResults: [true] + Array(repeating: false, count: 5), elapsedMs: 10_000)
         let router = MockReconnectRouter()
-        var cfg = WatchdogConfig(autoReconnectEnabled: true, failureWindowSec: 60)
+        var cfg = Self.scenarioConfig(window: 60)
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid", timeoutSec: 10)]
 
         let collector = PhaseCollector()
@@ -977,6 +1039,17 @@ struct ZTERouterCoreTests {
             .confirming(elapsedSec: 30, windowSec: 60),
             .confirming(elapsedSec: 45, windowSec: 60)
         ])
+    }
+
+    /// Timing the runner scenarios below are written for, independent of the shipped defaults.
+    private static func scenarioConfig(
+        autoReconnect: Bool = true, window: Int = 15, verifyLimit: Int = 60, maxReconnects: Int = 3, cooldown: Int = 300,
+        policy: WatchdogTriggerPolicy = .weighted
+    ) -> WatchdogConfig {
+        WatchdogConfig(
+            autoReconnectEnabled: autoReconnect, failureWindowSec: window, recheckIntervalSec: 5,
+            postReconnectGraceSec: verifyLimit, maxConsecutiveReconnects: maxReconnects, cooldownSec: cooldown, triggerPolicy: policy
+        )
     }
 
     private static let fastSleep: @Sendable (Duration) async throws -> Void = { _ in
@@ -1105,12 +1178,32 @@ struct ZTERouterCoreTests {
         #expect(URLEndpointProber.failureMessage(forStatusCode: 504) != nil)
 
         // Only "this Mac is offline" marks a probe as local-network-down; timeouts and DNS stay WAN failures.
-        #expect(out1.isLocalNetworkDown == false)
+        #expect(out1.localIssue == nil)
         #expect(URLEndpointProber.isLocalNetworkDownError(URLError(.notConnectedToInternet)) == true)
         #expect(URLEndpointProber.isLocalNetworkDownError(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)) == true)
         #expect(URLEndpointProber.isLocalNetworkDownError(URLError(.timedOut)) == false)
         #expect(URLEndpointProber.isLocalNetworkDownError(URLError(.cannotFindHost)) == false)
         #expect(URLEndpointProber.isLocalNetworkDownError(CancellationError()) == false)
+    }
+
+    @Test("A refused Bettbox port is a local issue, and so is any failure while this Mac has no network")
+    func testProberLocalIssues() async throws {
+        let endpoint = WatchdogEndpoint(name: "Test", urlString: "http://example.invalid/", timeoutSec: 3)
+
+        // Port 1 on loopback has no listener, so the connection is refused immediately.
+        let refused = await URLEndpointProber(proxyPort: 1, hasLocalNetwork: { true }).check(endpoint)
+        #expect(refused.reachable == false)
+        #expect(refused.localIssue == .proxyNotRunning)
+        let offline = await URLEndpointProber(proxyPort: 1, hasLocalNetwork: { false }).check(endpoint)
+        #expect(offline.localIssue == .networkDown)
+
+        // A listening proxy that answers 502 / 204 decides reachability on its own.
+        let dead = try StubProxy(status: "502 Bad Gateway")
+        let deadOutcome = await URLEndpointProber(proxyPort: dead.port, hasLocalNetwork: { true }).check(endpoint)
+        #expect(deadOutcome.reachable == false)
+        #expect(deadOutcome.localIssue == nil)
+        let alive = try StubProxy(status: "204 No Content")
+        #expect(await URLEndpointProber(proxyPort: alive.port, hasLocalNetwork: { true }).check(endpoint).reachable)
     }
 
     @Test("Keychain OSStatus classification distinguishes DarkWake deferral from user denial and missing item")
@@ -1846,17 +1939,19 @@ private actor SleepRecorder {
 }
 
 /// One probe call per scripted round (single-endpoint configs); calls past the script are healthy.
-/// Rounds listed in `localDownRounds` fail as "not connected to internet".
+/// Rounds listed in `localDownRounds` fail with `localIssue`.
 private actor ScriptedProber: EndpointProbing {
     private var roundResults: [Bool]
     private let elapsedMs: Int
     private let localDownRounds: Set<Int>
+    private let localIssue: ProbeLocalIssue
     private(set) var completedRounds = 0
 
-    init(roundResults: [Bool], elapsedMs: Int = 12, localDownRounds: Set<Int> = []) {
+    init(roundResults: [Bool], elapsedMs: Int = 12, localDownRounds: Set<Int> = [], localIssue: ProbeLocalIssue = .networkDown) {
         self.roundResults = roundResults
         self.elapsedMs = elapsedMs
         self.localDownRounds = localDownRounds
+        self.localIssue = localIssue
     }
 
     func check(_ endpoint: WatchdogEndpoint) async -> EndpointProbeOutcome {
@@ -1873,7 +1968,7 @@ private actor ScriptedProber: EndpointProbing {
             statusCode: ok ? 204 : nil,
             elapsedMs: elapsedMs,
             errorMessage: ok ? nil : (localDown ? "simulated: not connected to internet" : "simulated failure"),
-            isLocalNetworkDown: localDown
+            localIssue: localDown ? localIssue : nil
         )
     }
 }
@@ -2085,4 +2180,37 @@ private actor MockTransport: HTTPTransport {
         }
         return result
     }
+}
+
+/// Loopback HTTP proxy that answers the first connection with a fixed status line.
+private final class StubProxy: Sendable {
+    let port: Int
+    private let fd: Int32
+
+    init(status: String) throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, length) == 0 && listen(fd, 4) == 0 && getsockname(fd, $0, &length) == 0
+            }
+        }
+        guard bound else { throw POSIXError(.EADDRNOTAVAIL) }
+        self.fd = fd
+        self.port = Int(in_port_t(bigEndian: address.sin_port))
+        Thread.detachNewThread {
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else { return }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            _ = read(client, &buffer, buffer.count)
+            let reply = Array("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            _ = write(client, reply, reply.count)
+            close(client)
+        }
+    }
+
+    deinit { close(fd) }
 }

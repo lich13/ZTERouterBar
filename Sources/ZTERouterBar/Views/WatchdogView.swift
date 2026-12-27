@@ -49,7 +49,7 @@ struct WatchdogView: View {
                     .frame(width: 10, height: 10)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("外网限流保活守护")
+                    Text("Bettbox 默认代理保活守护")
                         .font(.headline)
                     Text(viewModel.watchdogPhase.displayLabel)
                         .font(.caption)
@@ -106,6 +106,7 @@ struct WatchdogView: View {
                 HStack {
                     Text("探测端点列表（支持手动编辑域名、权重与独立频率/超时）")
                         .font(.subheadline.weight(.semibold))
+                        .help("所有探测都经本机 Bettbox（127.0.0.1:\(String(URLEndpointProber.bettboxProxyPort))）发出，请只填分流规则指向「默认代理」的域名")
                     Spacer()
                     Button {
                         draftConfig.endpoints.append(WatchdogEndpoint(name: "自定义站点", urlString: "https://"))
@@ -155,7 +156,7 @@ struct WatchdogView: View {
                     .onChange(of: epVal.name) { _, _ in markDirty() }
                     .onSubmit { applyDraftConfig() }
 
-                TextField("检测链接 (http/https)", text: endpoint.urlString, prompt: Text("https://661313.xyz/test/generate_204"))
+                TextField("检测链接 (http/https)", text: endpoint.urlString, prompt: Text("http://cp.cloudflare.com/generate_204"))
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.body, design: .monospaced))
                     .onChange(of: epVal.urlString) { _, _ in markDirty() }
@@ -219,10 +220,10 @@ struct WatchdogView: View {
     private var policyAndTimingCard: some View {
         GroupBox("检测策略与防抖参数") {
             VStack(alignment: .leading, spacing: 10) {
-                Toggle("打开 App 后自动启动外网保活守护", isOn: $draftConfig.autoStart)
+                Toggle("打开 App 后自动启动默认代理保活守护", isOn: $draftConfig.autoStart)
                     .onChange(of: draftConfig.autoStart) { _, _ in applyDraftConfig() }
 
-                Toggle("外网持续异常时自动重连（关闭则仅推送通知）", isOn: $draftConfig.autoReconnectEnabled)
+                Toggle("默认代理持续不通时自动重连外网（关闭则仅推送通知）", isOn: $draftConfig.autoReconnectEnabled)
                     .onChange(of: draftConfig.autoReconnectEnabled) { _, _ in applyDraftConfig() }
 
                 Toggle("仅在当前 Wi-Fi 或以太网卡已匹配当前路由器配置时自动重连", isOn: $draftConfig.onlyWhenWiFiMatched)
@@ -269,7 +270,7 @@ struct WatchdogView: View {
                     }
                 }
 
-                Text("触发节奏：各端点按自身频率(s)与超时(s)独立检测；任一端点不通即进入确认期，每 \(draftConfig.recheckIntervalSec)s 对全部端点复检，连续 2 次不通先推送通知，任一轮恢复即取消；本机网络断开时只暂停判定。"
+                Text("触发节奏：各端点按自身频率(s)与超时(s)经本机 Bettbox 独立检测；任一端点不通即进入确认期，每 \(draftConfig.recheckIntervalSec)s 对全部端点复检，连续 2 次不通先推送通知，任一轮恢复即取消；本机网络断开或 Bettbox 未运行时只暂停判定。"
                     + (draftConfig.autoReconnectEnabled
                         ? "持续异常满 \(draftConfig.failureWindowSec)s 才重连；重连（含手动重连）后 \(WatchdogRunner.settleSec)s 开始验证，每 \(draftConfig.recheckIntervalSec)s 一轮，任一轮正常即通过，\(draftConfig.postReconnectGraceSec)s 内仍不通则再次重连，连续 \(draftConfig.maxConsecutiveReconnects) 次未通过则冷却 \(draftConfig.cooldownSec)s。"
                         : "自动重连未开启：只通知、不重连，下方重连参数暂不生效。"))

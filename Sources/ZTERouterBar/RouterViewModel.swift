@@ -446,11 +446,11 @@ final class RouterViewModel {
     func toggleWatchdog() {
         if isWatchdogRunning {
             stopWatchdog(userInitiated: true)
-            showToast("外网保活守护已停止")
+            showToast("默认代理保活守护已停止")
         } else {
             startWatchdog(userInitiated: true)
             if isWatchdogRunning {
-                showToast("外网保活守护已启动")
+                showToast("默认代理保活守护已启动")
             }
         }
     }
@@ -531,7 +531,7 @@ final class RouterViewModel {
             if recovered {
                 appendReconnectLog(.info, "重连后验证通过（用时 \(elapsedSec)s）")
             } else {
-                appendReconnectLog(.warning, "重连后验证未通过：\(elapsedSec)s 内外网仍不通")
+                appendReconnectLog(.warning, "重连后验证未通过：\(elapsedSec)s 内默认代理仍不通")
             }
         case let .log(entry):
             appendWatchdogLog(entry)

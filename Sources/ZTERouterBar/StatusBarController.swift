@@ -305,7 +305,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
         reconnectItem.isEnabled = viewModel.isCredentialReady && !viewModel.isReconnectingWAN
         menu.addItem(reconnectItem)
 
-        let watchdogTitle = viewModel.isWatchdogRunning ? "停止外网保活守护" : "开启外网保活守护"
+        let watchdogTitle = viewModel.isWatchdogRunning ? "停止默认代理保活守护" : "开启默认代理保活守护"
         let watchdogItem = NSMenuItem(title: watchdogTitle, action: #selector(menuToggleWatchdog), keyEquivalent: "")
         watchdogItem.target = self
         watchdogItem.isEnabled = viewModel.isCredentialReady

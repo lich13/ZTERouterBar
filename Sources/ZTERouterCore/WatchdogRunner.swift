@@ -58,26 +58,28 @@ extension WatchdogEvaluator {
         let verdict: String
         if policy == .weighted {
             let tally = weightTally(outcomes: snapshot)
-            verdict = (healthy ? "网络正常" : "未达到权重阈值") + "（可达权重 \(tally.reachable)/\(tally.total)）"
+            verdict = (healthy ? "默认代理畅通" : "未达到权重阈值") + "（可达权重 \(tally.reachable)/\(tally.total)）"
         } else {
-            verdict = healthy ? "网络正常" : "未达到可达条件"
+            verdict = healthy ? "默认代理畅通" : "默认代理不通"
         }
         entries.append(WatchdogLogEntry(level: healthy ? .success : .warning, message: "==> \(verdictLabel)：\(verdict)"))
         return entries
     }
 
-    /// True when the round has failures and every one of them is "this Mac has no network", not a WAN outage.
-    public static func failuresAreAllLocalNetworkDown(_ outcomes: [EndpointProbeOutcome]) -> Bool {
+    /// The issue on this Mac's side when every failure of the round has one, i.e. nothing points at the WAN link.
+    public static func localIssue(behind outcomes: [EndpointProbeOutcome]) -> ProbeLocalIssue? {
         let failures = outcomes.filter { !$0.reachable }
-        return !failures.isEmpty && failures.allSatisfy(\.isLocalNetworkDown)
+        return failures.allSatisfy { $0.localIssue != nil } ? failures.first?.localIssue : nil
     }
 }
 
 public struct WatchdogRunner: Sendable {
     /// Pause after a successful reconnect before the first verification probe.
-    public static let settleSec = 10
-    /// After start (or the local network coming back) failures are only logged, never confirmed, for this long.
+    public static let settleSec = 3
+    /// After start (or the local network or Bettbox coming back) failures are only logged, never confirmed, for this long.
     public static let warmupSec = 15
+    /// Healthy monitoring rounds in a row are logged at most this often; every other round is always logged.
+    public static let healthyLogIntervalSec = 60
     /// Pauses after consecutive failed reconnect API calls; the last value repeats.
     public static let apiFailureBackoffSec = [15, 30, 60]
 
@@ -115,7 +117,7 @@ public struct WatchdogRunner: Sendable {
     /// uninterrupted failure. After a reconnect the link is re-probed (first after `settleSec`, then every
     /// `recheckIntervalSec`) until a healthy round; only after `postReconnectGraceSec` with at least two full
     /// failing rounds does it redial again, and `maxConsecutiveReconnects` unverified reconnects end in a cooldown.
-    /// Rounds where every failure is "this Mac has no network" pause judging until the local network returns.
+    /// Rounds where every failure is on this Mac's side (no network, Bettbox not running) pause judging until it is fixed.
     /// With `startInVerification` the run begins in verification, taking over right after a manual reconnect.
     public func run(
         config rawConfig: WatchdogConfig,
@@ -169,7 +171,7 @@ private final class WatchdogSession {
     private enum VerificationResult {
         case recovered(elapsedSec: Int)
         case stillFailing(elapsedSec: Int)
-        case localNetworkDown
+        case localIssue(ProbeLocalIssue)
     }
 
     private let runner: WatchdogRunner
@@ -194,6 +196,7 @@ private final class WatchdogSession {
     /// approximates wall time, so the warm-up is not stretched by slow probes.
     private var probeElapsedMs = 0
     private var warmupUntilMs = 0
+    private var nextHealthyLogMs = 0
 
     private var elapsedEstimateMs: Int { timelineSec * 1000 + probeElapsedMs }
 
@@ -264,16 +267,17 @@ private final class WatchdogSession {
             let batch = await probe(dueEndpoints)
             let snapshot = endpoints.compactMap { latestByID[$0.id] }
             let healthy = WatchdogEvaluator.isHealthy(outcomes: snapshot, policy: config.triggerPolicy)
-            await logRound(snapshot: snapshot, probed: batch, healthy: healthy, verdictLabel: "本轮判定")
+            let allReachable = batch.allSatisfy(\.reachable)
+            await logRound(snapshot: snapshot, probed: batch, healthy: healthy, verdictLabel: "本轮判定", throttled: allReachable)
 
-            if batch.allSatisfy(\.reachable) {
+            if allReachable {
                 consecutiveReconnects = 0
                 notifiedThisOutage = false
                 await onEvent(.phaseChanged(.monitoring))
                 continue
             }
-            if WatchdogEvaluator.failuresAreAllLocalNetworkDown(batch) {
-                try await waitForLocalNetwork()
+            if let issue = WatchdogEvaluator.localIssue(behind: batch) {
+                try await waitForLocalRecovery(from: issue)
                 continue
             }
             if elapsedEstimateMs < warmupUntilMs {
@@ -308,24 +312,24 @@ private final class WatchdogSession {
                 await onEvent(.phaseChanged(.monitoring))
                 return nil
             }
-            if WatchdogEvaluator.failuresAreAllLocalNetworkDown(recheck) {
-                try await waitForLocalNetwork()
+            if let issue = WatchdogEvaluator.localIssue(behind: recheck) {
+                try await waitForLocalRecovery(from: issue)
                 return nil
             }
             if !notifiedThisOutage {
                 notifiedThisOutage = true
-                await onEvent(.probeFailureDetected(reason: "连续 2 次探测不通"))
+                await onEvent(.probeFailureDetected(reason: "默认代理连续 2 次探测不通"))
             }
             failingSec += config.recheckIntervalSec + probeSeconds(recheck)
         }
 
         guard config.autoReconnectEnabled else {
-            await onEvent(.phaseChanged(.paused(reason: "外网持续异常，自动重连未开启")))
-            await log(.warning, "持续 \(failingSec)s 检测不可达；自动重连未开启，仅通知，继续监测")
+            await onEvent(.phaseChanged(.paused(reason: "默认代理持续不通，自动重连未开启")))
+            await log(.warning, "默认代理持续 \(failingSec)s 不通；自动重连未开启，仅通知，继续监测")
             try await pauseAndRescheduleAll(seconds: minIntervalSec)
             return nil
         }
-        return .redial(reason: "持续 \(failingSec)s 检测不可达")
+        return .redial(reason: "默认代理持续 \(failingSec)s 不通")
     }
 
     // MARK: - Reconnecting
@@ -405,9 +409,9 @@ private final class WatchdogSession {
             await log(.success, "重连后验证通过（用时 \(elapsedSec)s）")
             await onEvent(.phaseChanged(.monitoring))
             return .monitor
-        case .localNetworkDown:
+        case let .localIssue(issue):
             // Abandon this verification: a Mac-side outage says nothing about the new WAN link.
-            try await waitForLocalNetwork()
+            try await waitForLocalRecovery(from: issue)
             return .monitor
         case let .stillFailing(elapsedSec):
             await onEvent(.reconnectVerified(recovered: false, elapsedSec: elapsedSec))
@@ -459,8 +463,8 @@ private final class WatchdogSession {
             if healthy {
                 return .recovered(elapsedSec: elapsedSec)
             }
-            if WatchdogEvaluator.failuresAreAllLocalNetworkDown(round) {
-                return .localNetworkDown
+            if let issue = WatchdogEvaluator.localIssue(behind: round) {
+                return .localIssue(issue)
             }
             if elapsedSec >= windowSec && rounds >= 2 {
                 return .stillFailing(elapsedSec: elapsedSec)
@@ -481,15 +485,17 @@ private final class WatchdogSession {
     // MARK: - Local network and warm-up
 
     /// Holds all judging (no notification, no redial, no reconnect counting) while every failure of a
-    /// full round is "this Mac has no network", then warms up before monitoring resumes.
-    private func waitForLocalNetwork() async throws {
-        await log(.warning, "本机网络未连接，暂停判定")
-        await onEvent(.phaseChanged(.paused(reason: "本机网络未连接，等待恢复")))
+    /// full round is on this Mac's side, then warms up before monitoring resumes.
+    private func waitForLocalRecovery(from initialIssue: ProbeLocalIssue) async throws {
+        var issue = initialIssue
+        await log(.warning, "\(issue.displayName)，暂停判定")
         while true {
+            await onEvent(.phaseChanged(.paused(reason: "\(issue.displayName)，等待恢复")))
             try await sleepSeconds(config.recheckIntervalSec)
             let round = await probe(endpoints)
             let healthy = WatchdogEvaluator.isHealthy(outcomes: round, policy: config.triggerPolicy)
-            if WatchdogEvaluator.failuresAreAllLocalNetworkDown(round) {
+            if let current = WatchdogEvaluator.localIssue(behind: round) {
+                issue = current
                 // Keep the UI current without flooding the log while the Mac is offline.
                 await onEvent(.probeRoundCompleted(round, overallHealthy: healthy))
                 continue
@@ -503,7 +509,7 @@ private final class WatchdogSession {
             }
             break
         }
-        await log(.info, "本机网络已恢复")
+        await log(.info, issue.recoveredText)
         await onEvent(.phaseChanged(.monitoring))
         await beginWarmup()
     }
@@ -559,9 +565,16 @@ private final class WatchdogSession {
         snapshot: [EndpointProbeOutcome],
         probed: [EndpointProbeOutcome],
         healthy: Bool,
-        verdictLabel: String
+        verdictLabel: String,
+        throttled: Bool = false
     ) async {
         await onEvent(.probeRoundCompleted(snapshot, overallHealthy: healthy))
+        if throttled {
+            guard elapsedEstimateMs >= nextHealthyLogMs else { return }
+            nextHealthyLogMs = elapsedEstimateMs + WatchdogRunner.healthyLogIntervalSec * 1000
+        } else {
+            nextHealthyLogMs = 0
+        }
         for entry in WatchdogEvaluator.roundLogEntries(
             probed: probed, snapshot: snapshot, policy: config.triggerPolicy, healthy: healthy, verdictLabel: verdictLabel
         ) {
