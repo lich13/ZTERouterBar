@@ -27,7 +27,7 @@ public struct WatchdogEndpoint: Codable, Equatable, Identifiable, Sendable {
 
     public static let defaultWeight = 1
     public static let defaultIntervalSec = 33
-    public static let defaultTimeoutSec = 3
+    public static let defaultTimeoutSec = 5
 
     public static let weightRange = 1...10
     public static let intervalRange = 5...3600
@@ -190,9 +190,11 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
     public var onlyWhenWiFiMatched: Bool
     public var endpoints: [WatchdogEndpoint]
 
-    public static let defaultFailureWindowSec = 10
+    /// With `defaultRecheckIntervalSec` and the default probe timeout this is five failing rounds in a row, the same
+    /// number of failures Bettbox needs before it stops trusting a node.
+    public static let defaultFailureWindowSec = 25
     public static let defaultRecheckIntervalSec = 2
-    public static let defaultPostReconnectGraceSec = 20
+    public static let defaultPostReconnectGraceSec = 60
     public static let defaultMaxConsecutiveReconnects = 3
     public static let defaultCooldownSec = 300
 
@@ -278,7 +280,8 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
     /// the old hair-trigger defaults (661313 weight 3, 3s recheck, 60s cooldown); versions below 6
     /// predate the Telegram preset; versions below 7 predate the 15s window / 180s grace / 10s timeout defaults;
     /// versions below 8 still carry the 180s blind grace, which became the post-reconnect verification limit;
-    /// versions below 9 judged the WAN as a whole, while the presets now measure Bettbox's 默认代理 only.
+    /// versions below 9 judged the WAN as a whole, while the presets now measure Bettbox's 默认代理 only;
+    /// version 9 shipped a 3s timeout / 10s window / 20s verification limit that redialed too eagerly.
     public func migratingLegacyDefaults(fromVersion version: Int) -> WatchdogConfig {
         var copy = version < 7 ? migratingPreV7Defaults(fromVersion: version) : self
         if version < 8, copy.postReconnectGraceSec == Self.v7DefaultPostReconnectGraceSec {
@@ -293,7 +296,15 @@ public struct WatchdogConfig: Codable, Equatable, Sendable {
             }
             if copy.failureWindowSec == 15 { copy.failureWindowSec = Self.defaultFailureWindowSec }
             if copy.recheckIntervalSec == 5 { copy.recheckIntervalSec = Self.defaultRecheckIntervalSec }
-            if copy.postReconnectGraceSec == 60 { copy.postReconnectGraceSec = Self.defaultPostReconnectGraceSec }
+        }
+        if version == 9 {
+            if copy.failureWindowSec == 10 { copy.failureWindowSec = Self.defaultFailureWindowSec }
+            if copy.postReconnectGraceSec == 20 { copy.postReconnectGraceSec = Self.defaultPostReconnectGraceSec }
+            let presetURLs = Set(WatchdogEndpoint.defaultPresets.map(\.urlString))
+            for idx in copy.endpoints.indices
+            where presetURLs.contains(copy.endpoints[idx].urlString) && copy.endpoints[idx].timeoutSec == 3 {
+                copy.endpoints[idx].timeoutSec = WatchdogEndpoint.defaultTimeoutSec
+            }
         }
         return copy.clamped()
     }

@@ -298,14 +298,14 @@ struct ZTERouterCoreTests {
         #expect(cfg.autoStart == true)
         #expect(cfg.autoReconnectEnabled == false)
         #expect(cfg.triggerPolicy == .allUnreachable)
-        #expect(cfg.failureWindowSec == 10)
+        #expect(cfg.failureWindowSec == 25)
         #expect(cfg.recheckIntervalSec == 2)
-        #expect(cfg.postReconnectGraceSec == 20)
+        #expect(cfg.postReconnectGraceSec == 60)
         #expect(cfg.maxConsecutiveReconnects == 3)
         #expect(cfg.cooldownSec == 300)
         #expect(cfg.endpoints.map(\.urlString) == ["http://cp.cloudflare.com/generate_204", "http://api.telegram.org/"])
         #expect(cfg.endpoints.map(\.intervalSec) == [5, 30])
-        #expect(cfg.endpoints.allSatisfy { $0.isValidHTTPURL && $0.weight == 1 && $0.timeoutSec == 3 })
+        #expect(cfg.endpoints.allSatisfy { $0.isValidHTTPURL && $0.weight == 1 && $0.timeoutSec == 5 })
 
         // Backwards-compatible decoding of v1.0.4 JSON with global checkTimeoutMs / pollIntervalSec & proxy keys
         let v104JSON = Data("""
@@ -337,8 +337,8 @@ struct ZTERouterCoreTests {
         #expect(migrated104.endpoints[0].weight == 1)
         #expect(migrated104.recheckIntervalSec == 2)
         #expect(migrated104.cooldownSec == 300)
-        #expect(migrated104.failureWindowSec == 10)
-        #expect(migrated104.postReconnectGraceSec == 20)
+        #expect(migrated104.failureWindowSec == 25)
+        #expect(migrated104.postReconnectGraceSec == 60)
         #expect(migrated104.autoReconnectEnabled == false)
 
         // v1.0.5 (defaults version 4) config with user-tuned timeouts: only the hair-trigger defaults change.
@@ -364,8 +364,8 @@ struct ZTERouterCoreTests {
         #expect(migrated105.endpoints.map(\.intervalSec) == [15, 33, 20])
         #expect(migrated105.recheckIntervalSec == 2)
         #expect(migrated105.cooldownSec == 300)
-        #expect(migrated105.failureWindowSec == 10)
-        #expect(migrated105.postReconnectGraceSec == 20)
+        #expect(migrated105.failureWindowSec == 25)
+        #expect(migrated105.postReconnectGraceSec == 60)
         #expect(migrated105.endpoints.count == 3)
         // Already-migrated configs keep whatever the user chose afterwards.
         var tuned = migrated105
@@ -382,8 +382,8 @@ struct ZTERouterCoreTests {
             triggerPolicy: .weighted,
             endpoints: Array(WatchdogEndpoint.v8Presets.dropLast())
         ).migratingLegacyDefaults(fromVersion: 5)
-        #expect(v110.failureWindowSec == 10)
-        #expect(v110.postReconnectGraceSec == 20)
+        #expect(v110.failureWindowSec == 25)
+        #expect(v110.postReconnectGraceSec == 60)
         #expect(v110.triggerPolicy == .allUnreachable)
         #expect(v110.endpoints.map(\.urlString) == WatchdogEndpoint.defaultPresets.map(\.urlString))
         let v110Tuned = WatchdogConfig(
@@ -404,8 +404,8 @@ struct ZTERouterCoreTests {
                 WatchdogEndpoint(name: "Cloudflare DoH", urlString: "https://cloudflare-dns.com/cdn-cgi/trace", weight: 1, intervalSec: 33, timeoutSec: 4)
             ]
         ).migratingLegacyDefaults(fromVersion: 6)
-        #expect(v6Config.failureWindowSec == 10)
-        #expect(v6Config.postReconnectGraceSec == 20)
+        #expect(v6Config.failureWindowSec == 25)
+        #expect(v6Config.postReconnectGraceSec == 60)
         #expect(v6Config.endpoints.count == 3)
         #expect(v6Config.endpoints.map(\.weight) == [2, 1, 1])
         #expect(v6Config.endpoints.map(\.timeoutSec) == [10, 10, 10])
@@ -906,11 +906,11 @@ struct ZTERouterCoreTests {
 
     @Test("Defaults v8 migration: only the untouched 180s grace becomes the verification limit default")
     func testWatchdogV8Migration() {
-        #expect(WatchdogConfig.defaultPostReconnectGraceSec == 20)
+        #expect(WatchdogConfig.defaultPostReconnectGraceSec == 60)
         #expect(WatchdogConfig.postReconnectGraceRange == 20...600)
 
         // v7: the untouched 180s default moves to the current default.
-        #expect(WatchdogConfig(postReconnectGraceSec: 180).migratingLegacyDefaults(fromVersion: 7).postReconnectGraceSec == 20)
+        #expect(WatchdogConfig(postReconnectGraceSec: 180).migratingLegacyDefaults(fromVersion: 7).postReconnectGraceSec == 60)
 
         // v7 values the user chose stay exactly as they are (the pre-v7 45/300, 30/60, 3/4 rules no longer run).
         let tunedPresets = WatchdogEndpoint.v8Presets.dropLast().enumerated().map { idx, preset in
@@ -926,10 +926,10 @@ struct ZTERouterCoreTests {
         // v6 legacy defaults still end on the current defaults; a custom value survives.
         let v6Defaults = WatchdogConfig(failureWindowSec: 60, postReconnectGraceSec: 300, endpoints: tunedPresets)
             .migratingLegacyDefaults(fromVersion: 6)
-        #expect(v6Defaults.failureWindowSec == 10)
-        #expect(v6Defaults.postReconnectGraceSec == 20)
+        #expect(v6Defaults.failureWindowSec == 25)
+        #expect(v6Defaults.postReconnectGraceSec == 60)
         #expect(v6Defaults.endpoints.allSatisfy { $0.timeoutSec == 10 })
-        #expect(WatchdogConfig(postReconnectGraceSec: 45).migratingLegacyDefaults(fromVersion: 6).postReconnectGraceSec == 20)
+        #expect(WatchdogConfig(postReconnectGraceSec: 45).migratingLegacyDefaults(fromVersion: 6).postReconnectGraceSec == 60)
         #expect(WatchdogConfig(postReconnectGraceSec: 90).migratingLegacyDefaults(fromVersion: 6).postReconnectGraceSec == 90)
 
         // A 180s limit chosen on v8 survives; out-of-range values are clamped.
@@ -949,9 +949,9 @@ struct ZTERouterCoreTests {
         #expect(untouched.endpoints.map(\.urlString) == WatchdogEndpoint.defaultPresets.map(\.urlString))
         #expect(untouched.triggerPolicy == .allUnreachable)
         #expect(untouched.autoReconnectEnabled)
-        #expect(untouched.failureWindowSec == 10)
+        #expect(untouched.failureWindowSec == 25)
         #expect(untouched.recheckIntervalSec == 2)
-        #expect(untouched.postReconnectGraceSec == 20)
+        #expect(untouched.postReconnectGraceSec == 60)
 
         let edited = WatchdogConfig(
             failureWindowSec: 40, recheckIntervalSec: 7, postReconnectGraceSec: 90, triggerPolicy: .weighted,
@@ -962,11 +962,35 @@ struct ZTERouterCoreTests {
         #expect(current.migratingLegacyDefaults(fromVersion: 9) == current)
     }
 
-    @Test("Shipped defaults: a dead 默认代理 redials 10s after the first failure and again about 20s after a redial that did not help")
+    @Test("Defaults v10 migration: only the untouched v9 timings slow down, tuned values and custom endpoints stay")
+    func testWatchdogV10Migration() {
+        func v9Endpoints(presetTimeoutSec: Int) -> [WatchdogEndpoint] {
+            WatchdogEndpoint.defaultPresets.map {
+                var copy = $0
+                copy.timeoutSec = presetTimeoutSec
+                return copy
+            } + [WatchdogEndpoint(name: "Custom", urlString: "https://custom.invalid/ping", timeoutSec: 3)]
+        }
+        let untouched = WatchdogConfig(
+            autoReconnectEnabled: true, failureWindowSec: 10, postReconnectGraceSec: 20, endpoints: v9Endpoints(presetTimeoutSec: 3)
+        ).migratingLegacyDefaults(fromVersion: 9)
+        #expect(untouched.failureWindowSec == 25)
+        #expect(untouched.postReconnectGraceSec == 60)
+        #expect(untouched.endpoints.map(\.timeoutSec) == [5, 5, 3])
+        #expect(untouched.autoReconnectEnabled)
+
+        let tuned = WatchdogConfig(failureWindowSec: 40, postReconnectGraceSec: 90, endpoints: v9Endpoints(presetTimeoutSec: 8))
+        #expect(tuned.migratingLegacyDefaults(fromVersion: 9) == tuned)
+        // The same numbers chosen on another version are the user's own.
+        let chosen = WatchdogConfig(failureWindowSec: 10, postReconnectGraceSec: 20, endpoints: v9Endpoints(presetTimeoutSec: 3))
+        #expect(chosen.migratingLegacyDefaults(fromVersion: 10) == chosen)
+    }
+
+    @Test("Shipped defaults: a dead 默认代理 redials after five failing rounds and again about 60s after a redial that did not help")
     func testWatchdogDefaultTimingWithTimeouts() async {
-        // Every failing probe times out at 3s. Rounds 1-3 confirm (2 x (2 + 3) = 10s) -> reconnect #1
-        // -> rounds 4-7 verify (3+3, then +5 each: 6, 11, 16, 21s) -> reconnect #2 -> round 8 recovers.
-        let prober = ScriptedProber(roundResults: [true] + Array(repeating: false, count: 7), elapsedMs: 3_000)
+        // Every failing probe times out at 5s. Rounds 1-5 confirm (4 x (2 + 5) = 28s) -> reconnect #1
+        // -> rounds 6-14 verify (3+5, then +7 each: 8, 15, ... 64s) -> reconnect #2 -> round 15 recovers.
+        let prober = ScriptedProber(roundResults: [true] + Array(repeating: false, count: 14), elapsedMs: 5_000)
         let router = MockReconnectRouter()
         var cfg = WatchdogConfig(autoReconnectEnabled: true)
         cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "http://example.invalid")]
@@ -977,12 +1001,12 @@ struct ZTERouterCoreTests {
                 await collector.record(event)
             }
         }
-        await Self.waitUntil { await prober.completedRounds >= 10 }
+        await Self.waitUntil { await prober.completedRounds >= 17 }
         task.cancel()
         await task.value
 
         #expect(await router.reconnectCount == 2)
-        #expect(await collector.triggerReasons == ["默认代理持续 10s 不通", "重连后 21s 仍不通"])
+        #expect(await collector.triggerReasons == ["默认代理持续 28s 不通", "重连后 64s 仍不通"])
         #expect(await collector.verifiedRecovered == [false, true])
     }
 

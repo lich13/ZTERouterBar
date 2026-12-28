@@ -40,7 +40,7 @@ enum SettingsKeys {
 final class SettingsStore {
     private typealias Keys = SettingsKeys
 
-    private static let currentWatchdogDefaultsVersion = 9
+    private static let currentWatchdogDefaultsVersion = 10
 
     var profiles: [RouterProfile] {
         didSet { saveProfiles() }
