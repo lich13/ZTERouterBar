@@ -1230,6 +1230,28 @@ struct ZTERouterCoreTests {
         #expect(await URLEndpointProber(proxyPort: alive.port, hasLocalNetwork: { true }).check(endpoint).reachable)
     }
 
+    @Test("Security tool keychain: exit codes map back to OSStatus, passwords survive the round trip encoding")
+    func testSecurityToolKeychain() {
+        let keychain = SecurityToolKeychain(service: "com.zte.routerbar.tests")
+        for status in [
+            KeychainLoadResult.errSecItemNotFoundCode, KeychainLoadResult.errSecInteractionNotAllowedCode,
+            KeychainLoadResult.errSecInteractionRequiredCode, KeychainLoadResult.errSecUserCanceledCode,
+            KeychainLoadResult.errSecAuthFailedCode, KeychainLoadResult.cssmErrCSPInDarkWake
+        ] {
+            // A process exit code keeps only the low byte.
+            #expect(SecurityToolKeychain.status(fromExitCode: Int32(UInt8(truncatingIfNeeded: status))) == status)
+        }
+        #expect(SecurityToolKeychain.status(fromExitCode: 0) == 0)
+        #expect(SecurityToolKeychain.status(fromExitCode: 45) == 45)
+
+        for password in ["admin", "a \"b\" \\ $c", "pä ss 密码"] {
+            let words = keychain.saveCommand(password, account: "A").split(separator: " ").map(String.init)
+            #expect(words.count == 8 && words.last == "-U\n")
+            #expect(SecurityToolKeychain.decode(words[6] + "\n") == password)
+        }
+        #expect(keychain.load(account: UUID().uuidString) == .notFound)
+    }
+
     @Test("Keychain OSStatus classification distinguishes DarkWake deferral from user denial and missing item")
     func testKeychainLoadResultClassification() {
         #expect(KeychainLoadResult.classify(status: 0, password: "pw") == .found("pw"))

@@ -14,6 +14,7 @@ public enum KeychainLoadResult: Equatable, Sendable {
     public static let errSecItemNotFoundCode: Int32 = -25_300
     public static let errSecUserCanceledCode: Int32 = -128
     public static let errSecAuthFailedCode: Int32 = -25_293
+    public static let errSecNotAvailableCode: Int32 = -25_291
 
     public static func classify(status: Int32, password: String?) -> KeychainLoadResult {
         if status == 0 {

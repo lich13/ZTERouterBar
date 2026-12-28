@@ -212,26 +212,43 @@ final class SettingsStore {
 }
 
 enum KeychainPasswordStore {
-    private static let profileService = "com.zte.routerbar.profile"
+    private static let keychain = SecurityToolKeychain(service: "com.zte.routerbar.password")
+    /// Items the app created itself up to 1.3.7; they are bound to the signature of a single build.
+    private static let legacyService = "com.zte.routerbar.profile"
     private static let retiredProxyService = "com.zte.routerbar.watchdogProxy"
     private static let logger = Logger(subsystem: "com.zte.routerbar", category: "keychain")
 
     static func loadPasswordResult(forProfileID id: UUID) -> KeychainLoadResult {
-        loadResult(service: profileService, account: id.uuidString)
-    }
-
-    static func loadPassword(forProfileID id: UUID) -> String? {
-        loadPasswordResult(forProfileID: id).password
+        let account = id.uuidString
+        var result = keychain.load(account: account)
+        if result == .notFound {
+            // Asks for authorization one last time, then the password moves to an item that survives updates.
+            result = loadLegacy(account: account)
+            if let password = result.password {
+                savePassword(password, forProfileID: id)
+            }
+        }
+        if let status = result.statusCode {
+            logger.warning("Keychain read returned status=\(status, privacy: .public) for profile=\(account, privacy: .public)")
+        }
+        return result
     }
 
     @discardableResult
     static func savePassword(_ password: String, forProfileID id: UUID) -> OSStatus {
-        save(password, service: profileService, account: id.uuidString)
+        let account = id.uuidString
+        let status = keychain.save(password, account: account)
+        if status == errSecSuccess {
+            deleteLegacy(account: account)
+        } else {
+            logger.warning("Keychain save returned status=\(status, privacy: .public) for profile=\(account, privacy: .public)")
+        }
+        return status
     }
 
-    @discardableResult
-    static func deletePassword(forProfileID id: UUID) -> OSStatus {
-        delete(service: profileService, account: id.uuidString)
+    static func deletePassword(forProfileID id: UUID) {
+        keychain.delete(account: id.uuidString)
+        deleteLegacy(account: id.uuidString)
     }
 
     static func purgeRetiredProxyPasswords() {
@@ -242,70 +259,21 @@ enum KeychainPasswordStore {
         SecItemDelete(query as CFDictionary)
     }
 
-    private static func loadResult(service: String, account: String) -> KeychainLoadResult {
+    private static func loadLegacy(account: String) -> KeychainLoadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: legacyService,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status != errSecSuccess && status != errSecItemNotFound {
-            logger.warning("Keychain read returned status=\(status, privacy: .public) for profile=\(account, privacy: .public)")
-        }
-        let password: String? = (status == errSecSuccess)
-            ? (item as? Data).flatMap { String(data: $0, encoding: .utf8) }
-            : nil
-        return KeychainLoadResult.classify(status: status, password: password)
+        return .classify(status: status, password: (item as? Data).flatMap { String(data: $0, encoding: .utf8) })
     }
 
-    private static func save(_ password: String, service: String, account: String) -> OSStatus {
-        let data = Data(password.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let attributes: [String: Any] = [
-            kSecValueData as String: data
-        ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return errSecSuccess
-        }
-        var newItem = query
-        newItem[kSecValueData as String] = data
-        if updateStatus == errSecItemNotFound {
-            let addStatus = SecItemAdd(newItem as CFDictionary, nil)
-            if addStatus != errSecSuccess {
-                logger.warning("Keychain add returned status=\(addStatus, privacy: .public) for profile=\(account, privacy: .public)")
-            }
-            return addStatus
-        }
-        // When explicitly saving a new password over an item created under a prior ad-hoc cdhash ACL,
-        // replace via delete + add unless the user explicitly canceled the system dialog.
-        if updateStatus != errSecUserCanceled {
-            let delStatus = SecItemDelete(query as CFDictionary)
-            if delStatus == errSecSuccess || delStatus == errSecItemNotFound {
-                let addStatus = SecItemAdd(newItem as CFDictionary, nil)
-                if addStatus != errSecSuccess {
-                    logger.warning("Keychain replace add returned status=\(addStatus, privacy: .public) for profile=\(account, privacy: .public)")
-                }
-                return addStatus
-            }
-        }
-        logger.warning("Keychain update returned status=\(updateStatus, privacy: .public) for profile=\(account, privacy: .public)")
-        return updateStatus
-    }
-
-    private static func delete(service: String, account: String) -> OSStatus {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        return SecItemDelete(query as CFDictionary)
+    /// `SecItemDelete` refuses items created by another build (errSecInvalidOwnerEdit); the system tool does not.
+    private static func deleteLegacy(account: String) {
+        SecurityToolKeychain(service: legacyService).delete(account: account)
     }
 }

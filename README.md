@@ -43,13 +43,14 @@
 ```bash
 # macOS
 swift test
-PACKAGE_DMG=1 APP_VERSION=1.3.7 ./scripts/build-app.sh release
+PACKAGE_DMG=1 APP_VERSION=1.3.8 ./scripts/build-app.sh release
 
 # Android (需 JDK 21+ 与 Android SDK)
-cd android && ./gradlew testDebugUnitTest assembleRelease -PappVersion=1.3.7
+cd android && ./gradlew testDebugUnitTest assembleRelease -PappVersion=1.3.8
 ```
 
 ## 隐私说明
 
 - 所有路由器管理密码均通过系统硬件/系统级安全存储（macOS `Keychain` / Android `AndroidKeyStore`）加密保存，不写入源码或明文配置。
+- macOS 端通过系统自带的 `/usr/bin/security` 读写钥匙串，更新 App 后无需重新授权；相应地，同一用户下运行的其他程序也能以同样方式读取这些密码。
 - Wi-Fi 名称、以太网卡硬件地址与网关信息仅在本地用于匹配已保存配置，不会上传到任何第三方服务器。
