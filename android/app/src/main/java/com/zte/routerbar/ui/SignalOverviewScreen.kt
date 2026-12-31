@@ -68,7 +68,7 @@ import com.zte.routerbar.core.WANConnectionState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SignalOverviewScreen(viewModel: RouterViewModel) {
+fun SignalOverviewScreen(viewModel: RouterViewModel, updateViewModel: AppUpdateViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
@@ -77,6 +77,8 @@ fun SignalOverviewScreen(viewModel: RouterViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> viewModel.setForegroundActive(true)
+                Lifecycle.Event.ON_RESUME -> updateViewModel.setResumed(true)
+                Lifecycle.Event.ON_PAUSE -> updateViewModel.setResumed(false)
                 Lifecycle.Event.ON_STOP -> viewModel.setForegroundActive(false)
                 else -> Unit
             }
@@ -250,7 +252,7 @@ fun SignalOverviewScreen(viewModel: RouterViewModel) {
         }
     }
 
-    ProfileConfigSheet(uiState = uiState, viewModel = viewModel)
+    ProfileConfigSheet(uiState = uiState, viewModel = viewModel, updateViewModel = updateViewModel)
 }
 
 @Composable
@@ -478,76 +480,74 @@ private fun WanReconnectHeroCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(accentColor)
+                )
+                Text(
+                    text = if (uiState.isReconnectingWan) "正在重连外网…" else state.localizedLabel,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                val ipLine = uiState.snapshot?.let { snap ->
+                    if (snap.wanIPv4.isNotEmpty()) "IPv4: ${snap.wanIPv4}" else snap.wanConnectStatus
+                }.orEmpty()
+                if (ipLine.isNotEmpty()) {
+                    Text(
+                        text = ipLine,
+                        style = MaterialTheme.typography.labelMedium.tabularNums(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            val canOperate = !uiState.isReconnectingWan && !uiState.isShuttingDown
+            Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(accentColor)
-                        )
-                        Text(
-                            text = if (uiState.isReconnectingWan) "正在重连外网…" else state.localizedLabel,
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    val snap = uiState.snapshot
-                    if (snap != null) {
-                        val ipLine = when {
-                            snap.wanIPv4.isNotEmpty() -> "IPv4: ${snap.wanIPv4}"
-                            snap.wanConnectStatus.isNotEmpty() -> snap.wanConnectStatus
-                            else -> ""
-                        }
-                        if (ipLine.isNotEmpty()) {
-                            Text(
-                                text = ipLine,
-                                style = MaterialTheme.typography.labelMedium.tabularNums(),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                IconButton(
+                OutlinedButton(
                     onClick = { viewModel.triggerShutdownDevice() },
-                    enabled = !uiState.isShuttingDown && !uiState.isReconnectingWan
+                    enabled = canOperate,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.error.copy(alpha = if (canOperate) 0.6f else 0.2f)
+                    ),
+                    modifier = Modifier.heightIn(min = 44.dp)
                 ) {
                     if (uiState.isShuttingDown) {
                         CircularProgressIndicator(
                             strokeWidth = 2.dp,
                             color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     } else {
                         Icon(
                             imageVector = AppIcons.Power,
-                            contentDescription = "关机",
-                            tint = MaterialTheme.colorScheme.error.copy(
-                                alpha = if (uiState.isReconnectingWan) 0.38f else 1f
-                            ),
-                            modifier = Modifier.size(22.dp)
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
                         )
                     }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (uiState.isShuttingDown) "关机中…" else "关机")
                 }
 
                 Button(
                     onClick = { viewModel.triggerReconnectWan() },
-                    enabled = !uiState.isReconnectingWan && !uiState.isShuttingDown,
+                    enabled = canOperate,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isConnected) {
                             MaterialTheme.colorScheme.primary
@@ -555,7 +555,9 @@ private fun WanReconnectHeroCard(
                             toneColor(MetricTone.EXCELLENT)
                         }
                     ),
-                    modifier = Modifier.heightIn(min = 44.dp)
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
                 ) {
                     if (uiState.isReconnectingWan) {
                         CircularProgressIndicator(

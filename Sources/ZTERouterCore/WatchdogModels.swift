@@ -117,7 +117,8 @@ public struct WatchdogEndpoint: Codable, Equatable, Identifiable, Sendable {
     ]
 
     /// Both hosts are routed to Bettbox's 默认代理 group (Final and the Telegram rule set), so either one answering
-    /// proves that group works. Plain HTTP keeps a probe at one round trip and lets a failed dial surface as 502.
+    /// proves that group works. Plain HTTP keeps a probe at one round trip and lets a failed dial surface as 502;
+    /// both hosts are on the system's HSTS list, so this only holds as long as the probe does not go through URLSession.
     public static var defaultPresets: [WatchdogEndpoint] {
         [
             WatchdogEndpoint(name: "默认代理 · Cloudflare", urlString: "http://cp.cloudflare.com/generate_204", intervalSec: 5),

@@ -1,4 +1,6 @@
 import Foundation
+import Network
+import os
 import SystemConfiguration
 
 public protocol EndpointProbing: Sendable {
@@ -6,11 +8,16 @@ public protocol EndpointProbing: Sendable {
 }
 
 /// Sends every probe through the local Bettbox proxy, whether or not the system proxy is switched on, so the
-/// result reflects the policy group Bettbox routes that host to.
+/// result reflects the policy group Bettbox routes that host to. Like Bettbox's own node test, every probe is a HEAD
+/// request on a new connection that is closed afterwards: a kept-alive connection dies with the WAN link it was opened
+/// on, and probes reusing it keep timing out long after the network is back.
 public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
     public static let bettboxProxyPort = 7890
 
-    private let session: URLSession
+    private static let userAgent = "ZTERouterBar-Watchdog/1.0"
+
+    private let sessionConfiguration: URLSessionConfiguration
+    private let connectionQueue = DispatchQueue(label: "com.zte.routerbar.probe")
     private let proxyPort: Int
     private let hasLocalNetwork: @Sendable () -> Bool
     private let now: @Sendable () -> SuspendingClock.Instant
@@ -28,7 +35,6 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.urlCache = nil
         config.httpShouldSetCookies = false
-        config.httpMaximumConnectionsPerHost = 4
         config.connectionProxyDictionary = [
             kCFNetworkProxiesHTTPEnable: 1,
             kCFNetworkProxiesHTTPProxy: "127.0.0.1",
@@ -39,13 +45,9 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
         ]
         self.proxyPort = proxyPort
         self.hasLocalNetwork = hasLocalNetwork
-        self.session = URLSession(configuration: config, delegate: RedirectBlockerDelegate(), delegateQueue: nil)
+        self.sessionConfiguration = config
         self.now = now
         self.sleep = sleep
-    }
-
-    deinit {
-        session.invalidateAndCancel()
     }
 
     public func check(_ endpoint: WatchdogEndpoint) async -> EndpointProbeOutcome {
@@ -55,29 +57,15 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
         }
 
         let timeoutSec = endpoint.timeoutSec
-        var request = URLRequest(
-            url: url,
-            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-            timeoutInterval: TimeInterval(timeoutSec)
-        )
-        request.httpMethod = "GET"
-        request.setValue("ZTERouterBar-Watchdog/1.0", forHTTPHeaderField: "User-Agent")
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        request.setValue("close", forHTTPHeaderField: "Connection")
-
         let start = now()
         var elapsedMs: Int { durationMillis(start.duration(to: now())) }
 
         do {
-            let response = try await fetchResponseWithHardTimeout(request: request, timeoutSec: timeoutSec)
-            guard let http = response as? HTTPURLResponse else {
-                return makeOutcome(endpoint, urlString: trimmedURL, reachable: false, elapsedMs: elapsedMs, errorMessage: "非 HTTP 响应")
+            let statusCode = try await fetchStatusCodeWithHardTimeout(url: url, timeoutSec: timeoutSec)
+            if let gatewayError = Self.failureMessage(forStatusCode: statusCode) {
+                return makeFailure(endpoint, urlString: trimmedURL, statusCode: statusCode, elapsedMs: elapsedMs, errorMessage: gatewayError)
             }
-            if let gatewayError = Self.failureMessage(forStatusCode: http.statusCode) {
-                return makeFailure(endpoint, urlString: trimmedURL, statusCode: http.statusCode, elapsedMs: elapsedMs, errorMessage: gatewayError)
-            }
-            return makeOutcome(endpoint, urlString: trimmedURL, reachable: true, statusCode: http.statusCode, elapsedMs: elapsedMs)
+            return makeOutcome(endpoint, urlString: trimmedURL, reachable: true, statusCode: statusCode, elapsedMs: elapsedMs)
         } catch is ProbeTimeoutError {
             return makeFailure(endpoint, urlString: trimmedURL, elapsedMs: elapsedMs, errorMessage: "请求超时 (\(timeoutSec)s)")
         } catch {
@@ -149,13 +137,14 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
 
     /// Enforces a hard suspending-clock ceiling so DNS or TLS stalls never exceed `endpoint.timeoutSec`
     /// while ignoring wall-clock time spent in macOS system sleep.
-    private func fetchResponseWithHardTimeout(request: URLRequest, timeoutSec: Int) async throws -> URLResponse {
-        let session = self.session
+    private func fetchStatusCodeWithHardTimeout(url: URL, timeoutSec: Int) async throws -> Int {
         let sleepFn = self.sleep
-        return try await withThrowingTaskGroup(of: URLResponse.self) { group in
+        return try await withThrowingTaskGroup(of: Int.self) { group in
             group.addTask {
-                let (_, response) = try await session.data(for: request)
-                return response
+                if url.scheme?.lowercased() == "http" {
+                    return try await self.plainHTTPStatusCode(url: url)
+                }
+                return try await self.httpsStatusCode(url: url, timeoutSec: timeoutSec)
             }
             group.addTask {
                 try await sleepFn(.seconds(timeoutSec))
@@ -167,6 +156,89 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
             group.cancelAll()
             return first
         }
+    }
+
+    /// Talks to the proxy port directly because URLSession upgrades hosts on the system's HSTS list (both presets)
+    /// to HTTPS, which costs a TLS handshake (7-10 KB) per new connection. A node that cannot be dialed answers 502.
+    private func plainHTTPStatusCode(url: URL) async throws -> Int {
+        // Credentials and fragments must not go into the request line.
+        var target = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        target?.user = nil
+        target?.password = nil
+        target?.fragment = nil
+        guard let host = url.host, let requestTarget = target?.string,
+              let port = NWEndpoint.Port(rawValue: UInt16(clamping: proxyPort)) else {
+            throw NotHTTPResponseError()
+        }
+        let authority = url.port.map { "\(host):\($0)" } ?? host
+        let request = """
+        HEAD \(requestTarget) HTTP/1.1\r
+        Host: \(authority)\r
+        User-Agent: \(Self.userAgent)\r
+        Accept: */*\r
+        Connection: close\r
+        \r
+
+        """
+        let connection = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let pending = OSAllocatedUnfairLock<CheckedContinuation<Int, any Error>?>(initialState: continuation)
+                let finish: @Sendable (Result<Int, any Error>) -> Void = { result in
+                    guard let continuation = pending.withLock({ slot in
+                        defer { slot = nil }
+                        return slot
+                    }) else { return }
+                    connection.stateUpdateHandler = nil
+                    connection.cancel()
+                    continuation.resume(with: result)
+                }
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
+                            if let error { finish(.failure(error)) }
+                        })
+                        // "HTTP/1.1 204" is all that is needed.
+                        connection.receive(minimumIncompleteLength: 12, maximumLength: 4096) { data, _, _, error in
+                            let head = String(decoding: (data ?? Data()).prefix(12), as: UTF8.self)
+                            if head.hasPrefix("HTTP/1."), let statusCode = Int(head.dropFirst(9)) {
+                                finish(.success(statusCode))
+                            } else {
+                                finish(.failure(error ?? NotHTTPResponseError()))
+                            }
+                        }
+                    case let .waiting(error), let .failed(error):
+                        finish(.failure(error))
+                    case .cancelled:
+                        finish(.failure(CancellationError()))
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: connectionQueue)
+            }
+        } onCancel: {
+            connection.cancel()
+        }
+    }
+
+    /// A session of its own per probe, since connections are pooled per session.
+    private func httpsStatusCode(url: URL, timeoutSec: Int) async throws -> Int {
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+            timeoutInterval: TimeInterval(timeoutSec)
+        )
+        request.httpMethod = "HEAD"
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+
+        let session = URLSession(configuration: sessionConfiguration, delegate: RedirectBlockerDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw NotHTTPResponseError() }
+        return http.statusCode
     }
 
     private func makeOutcome(
@@ -210,6 +282,10 @@ public final class URLEndpointProber: EndpointProbing, @unchecked Sendable {
 }
 
 private struct ProbeTimeoutError: Error {}
+
+private struct NotHTTPResponseError: LocalizedError {
+    var errorDescription: String? { "非 HTTP 响应" }
+}
 
 private final class RedirectBlockerDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(

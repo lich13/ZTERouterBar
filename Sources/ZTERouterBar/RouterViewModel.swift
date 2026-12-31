@@ -481,7 +481,7 @@ final class RouterViewModel {
         let healthy = WatchdogEvaluator.isHealthy(outcomes: results, policy: policy)
         lastProbeOutcomes = results
         WatchdogEvaluator.roundLogEntries(
-            probed: results, snapshot: results, policy: policy, healthy: healthy, verdictLabel: "单轮探测结果"
+            probed: results, policy: policy, healthy: healthy, verdictLabel: "单轮探测结果"
         ).forEach(appendWatchdogLog)
     }
 

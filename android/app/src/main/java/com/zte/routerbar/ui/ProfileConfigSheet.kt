@@ -55,7 +55,8 @@ import com.zte.routerbar.data.StoredAppSettings
 @Composable
 fun ProfileConfigSheet(
     uiState: RouterUiState,
-    viewModel: RouterViewModel
+    viewModel: RouterViewModel,
+    updateViewModel: AppUpdateViewModel
 ) {
     if (!uiState.isProfileSheetOpen) return
 
@@ -124,7 +125,7 @@ fun ProfileConfigSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "路由器配置与轮询设置",
+                    text = "配置与设置",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                     modifier = Modifier.weight(1f)
                 )
@@ -210,6 +211,8 @@ fun ProfileConfigSheet(
                     }
                 }
             }
+
+            ClientUpdateCard(viewModel = updateViewModel)
 
             // Saved profiles list
             Row(

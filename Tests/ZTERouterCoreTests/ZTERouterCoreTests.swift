@@ -1,5 +1,6 @@
 import Foundation
 import notify
+import os
 import Testing
 @testable import ZTERouterCore
 
@@ -668,7 +669,64 @@ struct ZTERouterCoreTests {
         #expect(phases.filter { $0 == .reconnecting }.count == 1)
     }
 
-    @Test("Any single failing endpoint starts confirmation; a healthy first recheck is a blip with no notification")
+    @Test("With one endpoint of the round reachable nothing is confirmed; a round that only probed a failing one is")
+    func testWatchdogMixedRoundStaysInMonitoring() async {
+        // t=30 (past the warm-up) probes both: fast answers, slow fails -> healthy. t=35 probes fast alone and it
+        // fails -> confirmation, which the first full recheck ends.
+        let fast = WatchdogEndpoint(name: "Fast", urlString: "http://fast.invalid", intervalSec: 5)
+        let slow = WatchdogEndpoint(name: "Slow", urlString: "http://slow.invalid", intervalSec: 30)
+        let prober = PerEndpointScriptedProber(scripts: [
+            fast.id: Array(repeating: true, count: 7) + [false],
+            slow.id: [true, false]
+        ])
+        let router = MockReconnectRouter()
+        var cfg = Self.scenarioConfig(policy: .allUnreachable)
+        cfg.endpoints = [fast, slow]
+
+        let collector = PhaseCollector()
+        let task = Task {
+            await WatchdogRunner(sleep: Self.fastSleep).run(config: cfg, prober: prober, router: router) { event in
+                await collector.record(event)
+            }
+        }
+        await Self.waitUntil { await prober.callCount(for: fast.id) >= 10 }
+        task.cancel()
+        await task.value
+
+        #expect(await router.reconnectCount == 0)
+        #expect(await collector.probeFailureCount == 0)
+        #expect(await collector.logMessages.contains { $0.hasPrefix("  不可达  Slow") })
+        let trace = await collector.trace
+        #expect(trace.filter { $0.hasPrefix("phase:异常确认中") }.count == 1)
+        let confirmIndex = trace.firstIndex { $0.hasPrefix("phase:异常确认中") }
+        #expect(confirmIndex.map { trace[..<$0].filter { $0 == "round" }.count } == 8)
+        // The UI keeps showing endpoints that were not due in a round.
+        #expect(await collector.roundOutcomeCounts.allSatisfy { $0 == 2 })
+    }
+
+    @Test("Losing the local network mid-round pauses judging even though another endpoint still answered")
+    func testWatchdogMixedRoundWithLocalIssuePauses() async {
+        let answered = WatchdogEndpoint(name: "Answered", urlString: "http://a.invalid", intervalSec: 5)
+        let cutOff = WatchdogEndpoint(name: "CutOff", urlString: "http://b.invalid", intervalSec: 5)
+        let prober = PerEndpointScriptedProber(scripts: [cutOff.id: [true, false]], localIssue: .networkDown)
+        var cfg = Self.scenarioConfig(policy: .allUnreachable)
+        cfg.endpoints = [answered, cutOff]
+
+        let collector = PhaseCollector()
+        let task = Task {
+            await WatchdogRunner(sleep: Self.fastSleep).run(config: cfg, prober: prober, router: MockReconnectRouter()) { event in
+                await collector.record(event)
+            }
+        }
+        await Self.waitUntil { await prober.callCount(for: cutOff.id) >= 4 }
+        task.cancel()
+        await task.value
+
+        #expect(await collector.logMessages.filter { $0.hasSuffix("暂停判定") }.count == 1)
+        #expect(await collector.probeFailureCount == 0)
+    }
+
+    @Test("A failing endpoint that was the only one probed starts confirmation; a healthy first recheck is a blip with no notification")
     func testWatchdogSingleEndpointFailureStartsConfirmation() async {
         // Fast (15s) fails alone at t=15 while the others' last results are fine (weighted 2/3 still healthy),
         // and alone again in the first full recheck: weighted healthy -> blip, no notification, no redial.
@@ -799,6 +857,30 @@ struct ZTERouterCoreTests {
         if let backoff15, let backoff30, let cooldown {
             #expect(backoff15 < backoff30 && backoff30 < cooldown)
         }
+    }
+
+    @Test("Recovering after a failed reconnect call resets the backoff for the next outage")
+    func testWatchdogBackoffRestartsAfterRecovery() async {
+        // Two outages of 1 + 3 failing rounds, each ending in a redial that throws, with a healthy round after each.
+        let outage = Array(repeating: false, count: 4)
+        let prober = ScriptedProber(roundResults: [true] + outage + [true] + outage)
+        let router = MockReconnectRouter(errors: Array(repeating: .transportError("simulated timeout"), count: 2))
+        var cfg = Self.scenarioConfig()
+        cfg.endpoints = [WatchdogEndpoint(name: "Test", urlString: "https://example.invalid")]
+
+        let collector = PhaseCollector()
+        let task = Task {
+            await WatchdogRunner(sleep: Self.fastSleep).run(config: cfg, prober: prober, router: router) { event in
+                await collector.record(event)
+            }
+        }
+        await Self.waitUntil { await prober.completedRounds >= 11 }
+        task.cancel()
+        await task.value
+
+        #expect(await router.reconnectCount == 2)
+        let backoffs = await collector.trace.filter { $0.contains("路由器暂时无法访问") && $0.hasPrefix("phase:") }
+        #expect(backoffs == Array(repeating: "phase:已暂停：路由器暂时无法访问，15s 后重试", count: 2))
     }
 
     @Test("Start-up warm-up: failures in the first 15s are only logged, the first one after it confirms")
@@ -1228,6 +1310,42 @@ struct ZTERouterCoreTests {
         #expect(deadOutcome.localIssue == nil)
         let alive = try StubProxy(status: "204 No Content")
         #expect(await URLEndpointProber(proxyPort: alive.port, hasLocalNetwork: { true }).check(endpoint).reachable)
+    }
+
+    @Test("Every probe is a plain HEAD on a connection of its own, even for hosts the system would upgrade to HTTPS", arguments: [
+        ("http://api.telegram.org/", "http://api.telegram.org/"),
+        ("http://user:secret@example.invalid/generate_204?a=1#private", "http://example.invalid/generate_204?a=1")
+    ])
+    func testProberUsesFreshConnections(urlString: String, requestTarget: String) async throws {
+        let proxy = try StubProxy(status: "204 No Content")
+        let prober = URLEndpointProber(proxyPort: proxy.port, hasLocalNetwork: { true })
+        let endpoint = WatchdogEndpoint(name: "Test", urlString: urlString, timeoutSec: 2)
+
+        for _ in 0..<2 {
+            let outcome = await prober.check(endpoint)
+            #expect(outcome.reachable)
+            #expect(outcome.statusCode == 204)
+        }
+        #expect(proxy.requestLines == [["HEAD \(requestTarget) HTTP/1.1"], ["HEAD \(requestTarget) HTTP/1.1"]])
+    }
+
+    @Test("A proxy that never answers ends in a timeout, and cancelling a probe returns at once")
+    func testProberTimeoutAndCancellation() async throws {
+        let proxy = try StubProxy(status: nil)
+        let prober = URLEndpointProber(proxyPort: proxy.port, hasLocalNetwork: { true })
+
+        let timedOut = await prober.check(WatchdogEndpoint(name: "Test", urlString: "http://example.invalid/", timeoutSec: 1))
+        #expect(timedOut.reachable == false)
+        #expect(timedOut.errorMessage == "请求超时 (1s)")
+        #expect(timedOut.localIssue == nil)
+
+        let slow = WatchdogEndpoint(name: "Test", urlString: "http://example.invalid/", timeoutSec: 30)
+        let start = ContinuousClock.now
+        let task = Task { await prober.check(slow) }
+        await Self.waitUntil { proxy.requestLines.count == 2 && !proxy.requestLines[1].isEmpty }
+        task.cancel()
+        #expect(await task.value.reachable == false)
+        #expect(start.duration(to: .now) < .seconds(10))
     }
 
     @Test("Security tool keychain: exit codes map back to OSStatus, passwords survive the round trip encoding")
@@ -2022,10 +2140,12 @@ private actor ScriptedProber: EndpointProbing {
 /// Per-endpoint scripts keyed by endpoint id; calls past an endpoint's script (or unscripted endpoints) are healthy.
 private actor PerEndpointScriptedProber: EndpointProbing {
     private let scripts: [UUID: [Bool]]
+    private let localIssue: ProbeLocalIssue?
     private var calls: [UUID: Int] = [:]
 
-    init(scripts: [UUID: [Bool]]) {
+    init(scripts: [UUID: [Bool]], localIssue: ProbeLocalIssue? = nil) {
         self.scripts = scripts
+        self.localIssue = localIssue
     }
 
     func callCount(for id: UUID) -> Int {
@@ -2045,7 +2165,8 @@ private actor PerEndpointScriptedProber: EndpointProbing {
             reachable: ok,
             statusCode: ok ? 204 : nil,
             elapsedMs: 12,
-            errorMessage: ok ? nil : "simulated failure"
+            errorMessage: ok ? nil : "simulated failure",
+            localIssue: ok ? nil : localIssue
         )
     }
 }
@@ -2078,6 +2199,7 @@ private actor PhaseCollector {
     private(set) var verifiedRecovered: [Bool] = []
     private(set) var verifiedElapsed: [Int] = []
     private(set) var logMessages: [String] = []
+    private(set) var roundOutcomeCounts: [Int] = []
     /// Ordered "phase:<label>", "round" and "log:<message>" entries for ordering assertions.
     private(set) var trace: [String] = []
 
@@ -2088,7 +2210,8 @@ private actor PhaseCollector {
         case let .phaseChanged(phase):
             phases.append(phase)
             trace.append("phase:\(phase.displayLabel)")
-        case .probeRoundCompleted:
+        case let .probeRoundCompleted(outcomes, _):
+            roundOutcomeCounts.append(outcomes.count)
             trace.append("round")
         case let .autoReconnectTriggered(reason):
             autoTriggerCount += 1
@@ -2228,12 +2351,17 @@ private actor MockTransport: HTTPTransport {
     }
 }
 
-/// Loopback HTTP proxy that answers the first connection with a fixed status line.
+/// Loopback HTTP proxy that answers only the first request of each connection and then leaves the connection
+/// open, like a kept-alive one whose path has died. Without a status it never answers at all.
 private final class StubProxy: Sendable {
     let port: Int
     private let fd: Int32
+    private let received = OSAllocatedUnfairLock<[[String]]>(initialState: [])
 
-    init(status: String) throws {
+    /// Request lines in arrival order, grouped by connection.
+    var requestLines: [[String]] { received.withLock { $0 } }
+
+    init(status: String?) throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
@@ -2247,14 +2375,27 @@ private final class StubProxy: Sendable {
         guard bound else { throw POSIXError(.EADDRNOTAVAIL) }
         self.fd = fd
         self.port = Int(in_port_t(bigEndian: address.sin_port))
+        let received = self.received
         Thread.detachNewThread {
-            let client = accept(fd, nil, nil)
-            guard client >= 0 else { return }
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            _ = read(client, &buffer, buffer.count)
-            let reply = Array("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-            _ = write(client, reply, reply.count)
-            close(client)
+            while true {
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { return }
+                let index = received.withLock { $0.append([]); return $0.count - 1 }
+                Thread.detachNewThread {
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let count = read(client, &buffer, buffer.count)
+                        guard count > 0 else { break }
+                        let line = String(decoding: buffer[..<count], as: UTF8.self).components(separatedBy: "\r\n")[0]
+                        let isFirst = received.withLock { $0[index].append(line); return $0[index].count == 1 }
+                        if isFirst, let status {
+                            let reply = Array("HTTP/1.1 \(status)\r\nContent-Length: 0\r\n\r\n".utf8)
+                            _ = write(client, reply, reply.count)
+                        }
+                    }
+                    close(client)
+                }
+            }
         }
     }
 

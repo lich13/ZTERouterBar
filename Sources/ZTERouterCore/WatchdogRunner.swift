@@ -44,10 +44,9 @@ public enum WatchdogEvaluator {
 }
 
 extension WatchdogEvaluator {
-    /// Per-endpoint lines for the endpoints probed this round, followed by the verdict over `snapshot`.
+    /// Per-endpoint lines for the endpoints probed this round, followed by the verdict over them.
     public static func roundLogEntries(
         probed: [EndpointProbeOutcome],
-        snapshot: [EndpointProbeOutcome],
         policy: WatchdogTriggerPolicy,
         healthy: Bool,
         verdictLabel: String
@@ -57,7 +56,7 @@ extension WatchdogEvaluator {
         }
         let verdict: String
         if policy == .weighted {
-            let tally = weightTally(outcomes: snapshot)
+            let tally = weightTally(outcomes: probed)
             verdict = (healthy ? "默认代理畅通" : "未达到权重阈值") + "（可达权重 \(tally.reachable)/\(tally.total)）"
         } else {
             verdict = healthy ? "默认代理畅通" : "默认代理不通"
@@ -113,8 +112,8 @@ public struct WatchdogRunner: Sendable {
     }
 
     /// Monitoring -> confirming (sustained failure window) -> reconnecting -> verifying -> monitoring.
-    /// Any failing endpoint starts the confirmation window, and a reconnect needs `failureWindowSec` of
-    /// uninterrupted failure. After a reconnect the link is re-probed (first after `settleSec`, then every
+    /// A round whose freshly probed endpoints fail the policy starts the confirmation window, and a reconnect
+    /// needs `failureWindowSec` of uninterrupted failure. After a reconnect the link is re-probed (first after `settleSec`, then every
     /// `recheckIntervalSec`) until a healthy round; only after `postReconnectGraceSec` with at least two full
     /// failing rounds does it redial again, and `maxConsecutiveReconnects` unverified reconnects end in a cooldown.
     /// Rounds where every failure is on this Mac's side (no network, Bettbox not running) pause judging until it is fixed.
@@ -255,7 +254,8 @@ private final class WatchdogSession {
 
     // MARK: - Monitoring and confirmation
 
-    /// Probes due endpoints on their own intervals; any failing endpoint (outside warm-up) starts confirmation.
+    /// Probes due endpoints on their own intervals and judges each round by those fresh results alone: earlier
+    /// results of endpoints that were not due neither excuse a failure nor cause one.
     private func monitorUntilRedial() async throws -> Step {
         while true {
             try Task.checkCancellation()
@@ -265,19 +265,17 @@ private final class WatchdogSession {
                 continue
             }
             let batch = await probe(dueEndpoints)
-            let snapshot = endpoints.compactMap { latestByID[$0.id] }
-            let healthy = WatchdogEvaluator.isHealthy(outcomes: snapshot, policy: config.triggerPolicy)
-            let allReachable = batch.allSatisfy(\.reachable)
-            await logRound(snapshot: snapshot, probed: batch, healthy: healthy, verdictLabel: "本轮判定", throttled: allReachable)
+            let healthy = WatchdogEvaluator.isHealthy(outcomes: batch, policy: config.triggerPolicy)
+            await logRound(probed: batch, healthy: healthy, verdictLabel: "本轮判定", throttled: batch.allSatisfy(\.reachable))
 
-            if allReachable {
-                consecutiveReconnects = 0
-                notifiedThisOutage = false
-                await onEvent(.phaseChanged(.monitoring))
-                continue
-            }
+            // Checked first: a Mac going offline mid-round can still have one endpoint answered in time.
             if let issue = WatchdogEvaluator.localIssue(behind: batch) {
                 try await waitForLocalRecovery(from: issue)
+                continue
+            }
+            if healthy {
+                noteOutageOver()
+                await onEvent(.phaseChanged(.monitoring))
                 continue
             }
             if elapsedEstimateMs < warmupUntilMs {
@@ -304,10 +302,9 @@ private final class WatchdogSession {
 
             let recheck = await probe(endpoints)
             let recovered = WatchdogEvaluator.isHealthy(outcomes: recheck, policy: config.triggerPolicy)
-            await logRound(snapshot: recheck, probed: recheck, healthy: recovered, verdictLabel: "本轮判定")
+            await logRound(probed: recheck, healthy: recovered, verdictLabel: "本轮判定")
             if recovered {
-                consecutiveReconnects = 0
-                notifiedThisOutage = false
+                noteOutageOver()
                 await log(.success, "确认期内恢复通畅，判定为瞬时抖动，不重连")
                 await onEvent(.phaseChanged(.monitoring))
                 return nil
@@ -402,9 +399,7 @@ private final class WatchdogSession {
     private func verifyReconnect() async throws -> Step {
         switch try await runVerification() {
         case let .recovered(elapsedSec):
-            consecutiveReconnects = 0
-            notifiedThisOutage = false
-            apiFailureStreak = 0
+            noteOutageOver()
             await onEvent(.reconnectVerified(recovered: true, elapsedSec: elapsedSec))
             await log(.success, "重连后验证通过（用时 \(elapsedSec)s）")
             await onEvent(.phaseChanged(.monitoring))
@@ -459,7 +454,7 @@ private final class WatchdogSession {
             rounds += 1
             elapsedMs += probeMilliseconds(round)
             let healthy = WatchdogEvaluator.isHealthy(outcomes: round, policy: config.triggerPolicy)
-            await logRound(snapshot: round, probed: round, healthy: healthy, verdictLabel: "验证轮")
+            await logRound(probed: round, healthy: healthy, verdictLabel: "验证轮")
             if healthy {
                 return .recovered(elapsedSec: elapsedSec)
             }
@@ -500,12 +495,9 @@ private final class WatchdogSession {
                 await onEvent(.probeRoundCompleted(round, overallHealthy: healthy))
                 continue
             }
-            await logRound(snapshot: round, probed: round, healthy: healthy, verdictLabel: "本轮判定")
+            await logRound(probed: round, healthy: healthy, verdictLabel: "本轮判定")
             if healthy {
-                // The outage behind any earlier redial is over; a later one starts from scratch.
-                consecutiveReconnects = 0
-                notifiedThisOutage = false
-                apiFailureStreak = 0
+                noteOutageOver()
             }
             break
         }
@@ -520,6 +512,13 @@ private final class WatchdogSession {
     }
 
     // MARK: - Helpers
+
+    /// A healthy round ends the outage behind any earlier redial; a later one starts from scratch.
+    private func noteOutageOver() {
+        consecutiveReconnects = 0
+        notifiedThisOutage = false
+        apiFailureStreak = 0
+    }
 
     /// Probes `targets`, records them in the snapshot and reschedules each on its own interval.
     private func probe(_ targets: [WatchdogEndpoint]) async -> [EndpointProbeOutcome] {
@@ -561,14 +560,14 @@ private final class WatchdogSession {
         timelineSec = max(earliest, timelineSec + delta)
     }
 
+    /// The UI gets the latest result of every endpoint, the log only the ones probed this round.
     private func logRound(
-        snapshot: [EndpointProbeOutcome],
         probed: [EndpointProbeOutcome],
         healthy: Bool,
         verdictLabel: String,
         throttled: Bool = false
     ) async {
-        await onEvent(.probeRoundCompleted(snapshot, overallHealthy: healthy))
+        await onEvent(.probeRoundCompleted(endpoints.compactMap { latestByID[$0.id] }, overallHealthy: healthy))
         if throttled {
             guard elapsedEstimateMs >= nextHealthyLogMs else { return }
             nextHealthyLogMs = elapsedEstimateMs + WatchdogRunner.healthyLogIntervalSec * 1000
@@ -576,7 +575,7 @@ private final class WatchdogSession {
             nextHealthyLogMs = 0
         }
         for entry in WatchdogEvaluator.roundLogEntries(
-            probed: probed, snapshot: snapshot, policy: config.triggerPolicy, healthy: healthy, verdictLabel: verdictLabel
+            probed: probed, policy: config.triggerPolicy, healthy: healthy, verdictLabel: verdictLabel
         ) {
             await onEvent(.log(entry))
         }
